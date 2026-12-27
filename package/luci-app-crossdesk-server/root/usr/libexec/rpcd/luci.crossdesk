@@ -14,17 +14,175 @@ is_true() {
 	esac
 }
 
+is_valid_port() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "${1:-0}" -ge 1 ] 2>/dev/null && [ "${1:-0}" -le 65535 ] 2>/dev/null
+}
+
+is_uint() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+is_ipv4_literal() {
+	_ip4="$1"
+	case "$_ip4" in
+		*[!0-9.]*|""|.*|*.|*..*) return 1 ;;
+	esac
+	_ip4_saved_ifs="$IFS"
+	IFS="."
+	set -- $_ip4
+	IFS="$_ip4_saved_ifs"
+	[ "$#" -eq 4 ] || return 1
+	for _ip4_oct in "$1" "$2" "$3" "$4"; do
+		[ -n "$_ip4_oct" ] || return 1
+		[ "$_ip4_oct" -ge 0 ] 2>/dev/null && [ "$_ip4_oct" -le 255 ] 2>/dev/null || return 1
+	done
+	return 0
+}
+
+_ipv6_part_group_count() {
+	_ipv6_part="$1"
+	_ipv6_allow_v4="${2:-1}"
+	IPV6_PART_GROUPS=0
+	[ -n "$_ipv6_part" ] || return 0
+	_ipv6_saved_ifs="$IFS"
+	IFS=":"
+	set -- $_ipv6_part
+	IFS="$_ipv6_saved_ifs"
+	_ipv6_seg_count=$#
+	_ipv6_seg_idx=0
+	for _ipv6_seg in "$@"; do
+		_ipv6_seg_idx=$((_ipv6_seg_idx + 1))
+		case "$_ipv6_seg" in
+			"") return 1 ;;
+			*.*)
+				[ "$_ipv6_allow_v4" = "1" ] || return 1
+				[ "$_ipv6_seg_idx" -eq "$_ipv6_seg_count" ] || return 1
+				is_ipv4_literal "$_ipv6_seg" || return 1
+				IPV6_PART_GROUPS=$((IPV6_PART_GROUPS + 2))
+				;;
+			*)
+				case "$_ipv6_seg" in
+					*[!0-9a-fA-F]*|?????*) return 1 ;;
+				esac
+				IPV6_PART_GROUPS=$((IPV6_PART_GROUPS + 1))
+				;;
+		esac
+	done
+	return 0
+}
+
+is_ipv6_literal() {
+	_ipv6="$1"
+	case "$_ipv6" in
+		*:*:*) ;;
+		*) return 1 ;;
+	esac
+	case "$_ipv6" in
+		*[!0-9a-fA-F:.]*|*:::*) return 1 ;;
+	esac
+	_ipv6_rest="${_ipv6#*::}"
+	case "$_ipv6_rest" in
+		*::*) return 1 ;;
+	esac
+
+	_ipv6_has_comp=0
+	case "$_ipv6" in
+		*::*)
+			_ipv6_has_comp=1
+			_ipv6_left="${_ipv6%%::*}"
+			_ipv6_right="${_ipv6#*::}"
+			;;
+		*)
+			_ipv6_left="$_ipv6"
+			_ipv6_right=""
+			;;
+	esac
+
+	if [ "$_ipv6_has_comp" -eq 1 ]; then
+		_ipv6_part_group_count "$_ipv6_left" 0 || return 1
+		_ipv6_left_groups="$IPV6_PART_GROUPS"
+		_ipv6_part_group_count "$_ipv6_right" 1 || return 1
+		[ $((_ipv6_left_groups + IPV6_PART_GROUPS)) -le 7 ]
+		return $?
+	fi
+	_ipv6_part_group_count "$_ipv6" 1 || return 1
+	[ "$IPV6_PART_GROUPS" -eq 8 ]
+}
+
+# A bare public host may be a DNS name, an IPv4 literal or an unbracketed IPv6
+# literal, but never host:port (a single colon pair is rejected below).
+is_safe_public_host() {
+	case "${1:-}" in
+		''|*[!0-9A-Za-z._:-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 253 ] || return 1
+	case "$1" in
+		-*|.*|*.|*-|*..*) return 1 ;;
+	esac
+	case "$1" in
+		*:*)
+			is_ipv6_literal "$1"
+			return $?
+			;;
+	esac
+	case "$1" in
+		*[!0-9.]*) ;;
+		*)
+			is_ipv4_literal "$1"
+			return $?
+			;;
+	esac
+	_host_saved_ifs="$IFS"
+	IFS="."
+	set -f
+	set -- $1
+	IFS="$_host_saved_ifs"
+	[ "$#" -ge 1 ] || { set +f; return 1; }
+	for _host_label in "$@"; do
+		case "$_host_label" in
+			''|-*|*-|*[!0-9A-Za-z._-]*) set +f; return 1 ;;
+		esac
+		[ "${#_host_label}" -le 63 ] || { set +f; return 1; }
+	done
+	set +f
+	return 0
+}
+
+# Return the UCI value, or the default when the option is unset or empty.
+uci_get_default() {
+	_uci_value="$(uci -q get "crossdesk.${1}" 2>/dev/null || true)"
+	if [ -n "$_uci_value" ]; then
+		printf '%s' "$_uci_value"
+	else
+		printf '%s' "${2:-}"
+	fi
+}
+
+# Return the raw UCI value; empty is a valid value (e.g. empty public_host).
+uci_get_raw() {
+	uci -q get "crossdesk.${1}" 2>/dev/null || true
+}
+
+# Extract a value from a JSON document; never fail the caller on malformed input.
+jget() {
+	printf '%s' "${1:-}" | jsonfilter -e "$2" 2>/dev/null || true
+}
+
 verify_cert_key_pair() {
 	cert_file="$1"
 	key_file="$2"
 	[ -f "$cert_file" ] && [ -s "$cert_file" ] && [ -r "$cert_file" ] || return 1
 	[ -f "$key_file" ] && [ -s "$key_file" ] && [ -r "$key_file" ] || return 1
-	if command -v openssl >/dev/null 2>&1; then
-		cert_pub="$(openssl x509 -in "$cert_file" -noout -pubkey 2>/dev/null)" || return 1
-		key_pub="$(openssl pkey -in "$key_file" -pubout 2>/dev/null)" || return 1
-		[ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ] || return 1
-	fi
-	return 0
+	command -v openssl >/dev/null 2>&1 || return 1
+	cert_pub="$(openssl x509 -in "$cert_file" -noout -pubkey 2>/dev/null)" || return 1
+	key_pub="$(openssl pkey -in "$key_file" -pubout 2>/dev/null)" || return 1
+	[ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ]
 }
 
 # Compare certificate notBefore against current UTC time without relying on non-POSIX date -d/-D flags.
@@ -41,7 +199,7 @@ is_cert_not_yet_valid() {
 		}
 		{
 			mon = m[$1]; day = sprintf("%02d", $2 + 0); hms = $3; yr = $4;
-			if (mon != "" && yr ~ /^[0-9]{4}$/ && hms ~ /^[0-9]{2}:[0-9]{2}:[0-9]{2}$/) {
+			if (mon != "" && yr ~ /^[0-9][0-9][0-9][0-9]$/ && hms ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) {
 				printf "%s-%s-%s %s", yr, mon, day, hms;
 			}
 		}
@@ -70,6 +228,7 @@ is_safe_ca_file() {
 
 	ca_text="$(openssl x509 -in "$ca_file" -noout -text 2>/dev/null || true)"
 	printf '%s\n' "$ca_text" | grep -q 'CA:TRUE' || return 1
+	openssl x509 -in "$ca_file" -checkend 0 -noout >/dev/null 2>&1 || return 1
 	if [ -f "$bundle_file" ] && [ ! -L "$bundle_file" ] && [ -r "$bundle_file" ]; then
 		openssl verify -CAfile "$ca_file" "$bundle_file" >/dev/null 2>&1 || return 1
 	fi
@@ -77,13 +236,21 @@ is_safe_ca_file() {
 }
 
 format_url_host() {
-	h="$1"
-	case "$h" in
-		\[*\]) printf '%s' "$h" ;;
-		*:*) printf '[%s]' "$h" ;;
-		*) printf '%s' "$h" ;;
+	fh="$1"
+	case "$fh" in
+		*:*)
+			if is_ipv6_literal "$fh"; then
+				printf '[%s]' "$fh"
+			else
+				printf '%s' "$fh"
+			fi
+			;;
+		*) printf '%s' "$fh" ;;
 	esac
 }
+
+diag_errors=0
+diag_warnings=0
 
 add_diag_item() {
 	d_id="$1"
@@ -91,6 +258,10 @@ add_diag_item() {
 	d_status="$3"
 	d_detail="$4"
 	d_hint="$5"
+	case "$d_status" in
+		error) diag_errors=$((diag_errors + 1)) ;;
+		warn) diag_warnings=$((diag_warnings + 1)) ;;
+	esac
 	json_add_object ""
 	json_add_string id "$d_id"
 	json_add_string name "$d_name"
@@ -98,6 +269,93 @@ add_diag_item() {
 	json_add_string detail "$d_detail"
 	json_add_string hint "$d_hint"
 	json_close_object
+}
+
+firewall_zone_exists() {
+	zone="$1"
+	[ -n "$zone" ] || return 1
+	command -v uci >/dev/null 2>&1 || return 1
+	zones="$(uci -q show firewall 2>/dev/null | sed -n 's/^firewall\.\([^.=]*\)=zone$/\1/p')"
+	[ -n "$zones" ] || return 1
+	for zone_sec in $zones; do
+		zone_name="$(uci -q get "firewall.${zone_sec}.name" 2>/dev/null || true)"
+		if [ "$zone_name" = "$zone" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+check_fw_rule() {
+	fw_json="$1"
+	fw_base="$2"
+	fw_name="$3"
+	fw_src="$4"
+	fw_proto="$5"
+	fw_dest_port="$6"
+	[ "$(jget "$fw_json" "@.${fw_base}.type")" = "rule" ] || return 1
+	[ "$(jget "$fw_json" "@.${fw_base}.name")" = "$fw_name" ] || return 1
+	[ "$(jget "$fw_json" "@.${fw_base}.src")" = "$fw_src" ] || return 1
+	[ "$(jget "$fw_json" "@.${fw_base}.proto")" = "$fw_proto" ] || return 1
+	[ "$(jget "$fw_json" "@.${fw_base}.dest_port")" = "$fw_dest_port" ] || return 1
+	[ "$(jget "$fw_json" "@.${fw_base}.target")" = "ACCEPT" ] || return 1
+}
+
+# Verify that an active nft rule line carries the fw4 comment generated for the
+# exact procd instance rule (ubus:<service>[<instance>] rule <n>) and the expected
+# protocol/destination port expression. Matching only the bare port number in
+# the whole table could be satisfied by unrelated rules.
+nft_rule_present() {
+	nrp_out="$1"
+	nrp_marker="$2"
+	nrp_proto="$3"
+	nrp_port="$4"
+	printf '%s\n' "$nrp_out" | awk -v marker="$nrp_marker" -v proto="$nrp_proto" -v port="$nrp_port" '
+		index($0, marker) > 0 {
+			n = split($0, tok, /[ \t]+/)
+			for (i = 1; i + 2 <= n; i++) {
+				if (tok[i] != proto || tok[i + 1] != "dport")
+					continue
+				val = tok[i + 2]
+				gsub(/[{}",]/, "", val)
+				if (val == port)
+					found = 1
+				if (val == "{" || tok[i + 2] ~ /^\{/) {
+					for (j = i + 2; j <= n; j++) {
+						v = tok[j]
+						gsub(/[{}",]/, "", v)
+						if (v == port)
+							found = 1
+						if (tok[j] ~ /\}/)
+							break
+					}
+				}
+			}
+		}
+		END { exit(found ? 0 : 1) }
+	'
+}
+
+# Check whether netstat shows a listener on the given port/protocol and, when
+# required_pid=1, whether the listener's PID column matches expect_pid.
+netstat_has_listener() {
+	nhl_out="$1"
+	nhl_proto="$2"
+	nhl_port="$3"
+	nhl_pid="$4"
+	nhl_require_pid="$5"
+	printf '%s\n' "$nhl_out" | awk -v proto="$nhl_proto" -v p="$nhl_port" -v pid="$nhl_pid" -v require_pid="$nhl_require_pid" '
+		$1 ~ ("^" proto) && $4 ~ (":" p "$") {
+			if (require_pid == 0 || pid == "") {
+				found = 1
+			} else {
+				n = split($0, f, /[ \t]+/)
+				if (f[n] ~ ("^" pid "/"))
+					found = 1
+			}
+		}
+		END { exit(found ? 0 : 1) }
+	'
 }
 
 get_status() {
@@ -108,14 +366,14 @@ get_status() {
 	coturn_pid=0
 
 	if [ -n "$svc_json" ] && [ "$svc_json" != "{}" ] && command -v jsonfilter >/dev/null 2>&1; then
-		srv_r="$(printf '%s' "$svc_json" | jsonfilter -e '@.crossdesk.instances.server.running' 2>/dev/null || true)"
-		srv_p="$(printf '%s' "$svc_json" | jsonfilter -e '@.crossdesk.instances.server.pid' 2>/dev/null || true)"
-		turn_r="$(printf '%s' "$svc_json" | jsonfilter -e '@.crossdesk.instances.coturn.running' 2>/dev/null || true)"
-		turn_p="$(printf '%s' "$svc_json" | jsonfilter -e '@.crossdesk.instances.coturn.pid' 2>/dev/null || true)"
+		srv_r="$(jget "$svc_json" '@.crossdesk.instances.server.running')"
+		srv_p="$(jget "$svc_json" '@.crossdesk.instances.server.pid')"
+		turn_r="$(jget "$svc_json" '@.crossdesk.instances.coturn.running')"
+		turn_p="$(jget "$svc_json" '@.crossdesk.instances.coturn.pid')"
 		[ "$srv_r" = "true" ] && server_running=1
-		[ -n "$srv_p" ] && server_pid="$srv_p"
+		case "$srv_p" in ''|*[!0-9]*) ;; *) server_pid="$srv_p" ;; esac
 		[ "$turn_r" = "true" ] && coturn_running=1
-		[ -n "$turn_p" ] && coturn_pid="$turn_p"
+		case "$turn_p" in ''|*[!0-9]*) ;; *) coturn_pid="$turn_p" ;; esac
 	fi
 
 	external_ip=""
@@ -123,7 +381,7 @@ get_status() {
 		external_ip="$(tr -d ' \t\r\n' < "$STATE_IP_FILE" 2>/dev/null || true)"
 	fi
 
-	enabled_val="$(uci -q get crossdesk.main.enabled 2>/dev/null || true)"
+	enabled_val="$(uci_get_default main.enabled 0)"
 	enabled_bool=0
 	is_true "$enabled_val" && enabled_bool=1
 
@@ -132,31 +390,34 @@ get_status() {
 		autostart=1
 	fi
 
-	data_dir="$(uci -q get crossdesk.main.data_dir 2>/dev/null || printf '/opt/crossdesk')"
-	server_port="$(uci -q get crossdesk.main.server_port 2>/dev/null || printf '9099')"
-	public_host="$(uci -q get crossdesk.main.public_host 2>/dev/null || true)"
-	cert_mode="$(uci -q get crossdesk.main.cert_mode 2>/dev/null || printf 'selfsigned')"
-	tls_cert="$(uci -q get crossdesk.main.tls_cert 2>/dev/null || true)"
-	tls_key="$(uci -q get crossdesk.main.tls_key 2>/dev/null || true)"
-	cron_ip_sync_interval="$(uci -q get crossdesk.main.cron_ip_sync_interval 2>/dev/null || printf '5')"
-	cron_cert_reload_val="$(uci -q get crossdesk.main.cron_cert_reload 2>/dev/null || printf '1')"
+	data_dir="$(uci_get_default main.data_dir '/opt/crossdesk')"
+	server_port="$(uci_get_default main.server_port '9099')"
+	public_host="$(uci_get_raw main.public_host)"
+	cert_mode="$(uci_get_default main.cert_mode 'selfsigned')"
+	tls_cert="$(uci_get_raw main.tls_cert)"
+	tls_key="$(uci_get_raw main.tls_key)"
+	cron_ip_sync_interval="$(uci_get_default main.cron_ip_sync_interval '5')"
+	cron_cert_reload_val="$(uci_get_default main.cron_cert_reload '1')"
 	cron_cert_reload=0
 	is_true "$cron_cert_reload_val" && cron_cert_reload=1
 
+	# Only count active (non-comment) managed lines while the service is enabled.
 	cron_active=0
-	if [ -f "$CRON_FILE" ] && [ -r "$CRON_FILE" ] && grep -q -F "$CRON_TAG" "$CRON_FILE" 2>/dev/null; then
-		cron_active=1
+	if [ "$enabled_bool" -eq 1 ] && [ -f "$CRON_FILE" ] && [ -r "$CRON_FILE" ]; then
+		if grep -v '^[[:space:]]*#' "$CRON_FILE" 2>/dev/null | grep -q -F "$CRON_TAG" 2>/dev/null; then
+			cron_active=1
+		fi
 	fi
 
-	coturn_en="$(uci -q get crossdesk.coturn.enabled 2>/dev/null || printf '1')"
+	coturn_en="$(uci_get_default coturn.enabled '1')"
 	coturn_enabled=0
 	is_true "$coturn_en" && coturn_enabled=1
-	coturn_port="$(uci -q get crossdesk.coturn.port 2>/dev/null || printf '3478')"
+	coturn_port="$(uci_get_default coturn.port '3478')"
 	turnserver_installed=0
 	command -v turnserver >/dev/null 2>&1 && turnserver_installed=1
 
-	admin_user="$(uci -q get crossdesk.main.admin_username 2>/dev/null || true)"
-	admin_pass="$(uci -q get crossdesk.main.admin_password 2>/dev/null || true)"
+	admin_user="$(uci_get_raw main.admin_username)"
+	admin_pass="$(uci_get_raw main.admin_password)"
 	admin_enabled=0
 	if [ -n "$admin_user" ] && [ -n "$admin_pass" ]; then
 		admin_enabled=1
@@ -168,18 +429,19 @@ get_status() {
 	active_connection_count=-1
 	server_version=""
 
-	if [ "$server_running" -eq 1 ] && command -v curl >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
-		stats_json="$(curl -fsSk --max-time 2 --max-filesize 65536 "https://127.0.0.1:${server_port:-9099}/stats" 2>/dev/null | head -c 16384 || true)"
+	if [ "$server_running" -eq 1 ] && is_valid_port "$server_port" \
+		&& command -v curl >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+		stats_json="$(curl -fsSk --max-time 2 --max-filesize 65536 "https://127.0.0.1:${server_port}/stats" 2>/dev/null | head -c 16384 || true)"
 		if [ -n "$stats_json" ]; then
-			val="$(printf '%s' "$stats_json" | jsonfilter -e '@.online_device_count' 2>/dev/null || true)"
+			val="$(jget "$stats_json" '@.online_device_count')"
 			case "$val" in ''|*[!0-9]*) ;; *) online_device_count="$val" ;; esac
-			val="$(printf '%s' "$stats_json" | jsonfilter -e '@.online_pc_client_count' 2>/dev/null || true)"
+			val="$(jget "$stats_json" '@.online_pc_client_count')"
 			case "$val" in ''|*[!0-9]*) ;; *) online_pc_client_count="$val" ;; esac
-			val="$(printf '%s' "$stats_json" | jsonfilter -e '@.online_mobile_client_count' 2>/dev/null || true)"
+			val="$(jget "$stats_json" '@.online_mobile_client_count')"
 			case "$val" in ''|*[!0-9]*) ;; *) online_mobile_client_count="$val" ;; esac
-			val="$(printf '%s' "$stats_json" | jsonfilter -e '@.active_connection_count' 2>/dev/null || true)"
+			val="$(jget "$stats_json" '@.active_connection_count')"
 			case "$val" in ''|*[!0-9]*) ;; *) active_connection_count="$val" ;; esac
-			server_version="$(printf '%s' "$stats_json" | jsonfilter -e '@.server_version' 2>/dev/null || true)"
+			server_version="$(jget "$stats_json" '@.server_version')"
 		fi
 	fi
 
@@ -190,6 +452,8 @@ get_status() {
 		active_cert="${data_dir}/certs/api.crossdesk.cn_bundle.crt"
 		active_key="${data_dir}/certs/api.crossdesk.cn.key"
 	fi
+	openssl_available=0
+	command -v openssl >/dev/null 2>&1 && openssl_available=1
 	cert_exists=0
 	cert_valid=0
 	cert_not_yet_valid=0
@@ -198,7 +462,7 @@ get_status() {
 	cert_not_after=""
 	if [ -n "$active_cert" ] && [ -f "$active_cert" ] && [ -s "$active_cert" ] && [ -r "$active_cert" ]; then
 		cert_exists=1
-		if command -v openssl >/dev/null 2>&1; then
+		if [ "$openssl_available" -eq 1 ]; then
 			cert_not_after="$(openssl x509 -in "$active_cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)"
 			if is_cert_not_yet_valid "$active_cert"; then
 				cert_not_yet_valid=1
@@ -208,9 +472,9 @@ get_status() {
 					cert_expiring_soon=1
 				fi
 			fi
-		fi
-		if verify_cert_key_pair "$active_cert" "$active_key"; then
-			cert_key_match=1
+			if verify_cert_key_pair "$active_cert" "$active_key"; then
+				cert_key_match=1
+			fi
 		fi
 	fi
 
@@ -243,6 +507,7 @@ get_status() {
 	json_add_int active_connection_count "$active_connection_count"
 	json_add_string server_version "${server_version:-}"
 	json_add_boolean cert_exists "$cert_exists"
+	json_add_boolean openssl_available "$openssl_available"
 	json_add_boolean cert_valid "$cert_valid"
 	json_add_boolean cert_not_yet_valid "$cert_not_yet_valid"
 	json_add_boolean cert_key_match "$cert_key_match"
@@ -251,7 +516,7 @@ get_status() {
 	json_add_boolean root_ca_available "$root_ca_available"
 
 	json_add_array minigate_certs
-	if [ -d /etc/minigate/certs ]; then
+	if [ "$openssl_available" -eq 1 ] && [ -d /etc/minigate/certs ]; then
 		for cert_dir in /etc/minigate/certs/*; do
 			[ -d "$cert_dir" ] || continue
 			mg_cert="${cert_dir}/fullchain.pem"
@@ -271,8 +536,8 @@ get_status() {
 }
 
 get_root_ca() {
-	data_dir="$(uci -q get crossdesk.main.data_dir 2>/dev/null || printf '/opt/crossdesk')"
-	cert_mode="$(uci -q get crossdesk.main.cert_mode 2>/dev/null || printf 'selfsigned')"
+	data_dir="$(uci_get_default main.data_dir '/opt/crossdesk')"
+	cert_mode="$(uci_get_default main.cert_mode 'selfsigned')"
 	ca_file="${data_dir}/certs/api.crossdesk.cn_root.crt"
 
 	if [ "$cert_mode" != "selfsigned" ]; then
@@ -327,40 +592,48 @@ get_root_ca() {
 
 run_diagnose() {
 	svc_json="$(ubus call service list '{"name":"crossdesk"}' 2>/dev/null || true)"
-	enabled_val="$(uci -q get crossdesk.main.enabled 2>/dev/null || true)"
+	enabled_val="$(uci_get_default main.enabled 0)"
 	enabled_bool=0
 	is_true "$enabled_val" && enabled_bool=1
 
-	data_dir="$(uci -q get crossdesk.main.data_dir 2>/dev/null || printf '/opt/crossdesk')"
-	server_port="$(uci -q get crossdesk.main.server_port 2>/dev/null || printf '9099')"
-	public_host="$(uci -q get crossdesk.main.public_host 2>/dev/null || true)"
-	ip_mode="$(uci -q get crossdesk.main.external_ip_mode 2>/dev/null || printf 'iface')"
-	cert_mode="$(uci -q get crossdesk.main.cert_mode 2>/dev/null || printf 'selfsigned')"
-	tls_cert="$(uci -q get crossdesk.main.tls_cert 2>/dev/null || true)"
-	tls_key="$(uci -q get crossdesk.main.tls_key 2>/dev/null || true)"
-	fw_en="$(uci -q get crossdesk.main.firewall_enable 2>/dev/null || printf '1')"
-	fw_zone="$(uci -q get crossdesk.main.firewall_zone 2>/dev/null || printf 'wan')"
-	cron_interval="$(uci -q get crossdesk.main.cron_ip_sync_interval 2>/dev/null || printf '5')"
-	cron_reload_val="$(uci -q get crossdesk.main.cron_cert_reload 2>/dev/null || printf '1')"
+	data_dir="$(uci_get_default main.data_dir '/opt/crossdesk')"
+	server_port="$(uci_get_default main.server_port '9099')"
+	server_port_valid=0
+	is_valid_port "$server_port" && server_port_valid=1
+	public_host="$(uci_get_raw main.public_host)"
+	ip_mode="$(uci_get_default main.external_ip_mode 'iface')"
+	cert_mode="$(uci_get_default main.cert_mode 'selfsigned')"
+	tls_cert="$(uci_get_raw main.tls_cert)"
+	tls_key="$(uci_get_raw main.tls_key)"
+	fw_en="$(uci_get_default main.firewall_enable '1')"
+	fw_zone="$(uci_get_default main.firewall_zone 'wan')"
+	cron_interval="$(uci_get_default main.cron_ip_sync_interval '5')"
+	cron_reload_val="$(uci_get_default main.cron_cert_reload '1')"
 	cron_reload_bool=0
 	is_true "$cron_reload_val" && cron_reload_bool=1
 
-	coturn_en="$(uci -q get crossdesk.coturn.enabled 2>/dev/null || printf '1')"
+	coturn_en="$(uci_get_default coturn.enabled '1')"
 	coturn_enabled=0
 	is_true "$coturn_en" && coturn_enabled=1
-	coturn_port="$(uci -q get crossdesk.coturn.port 2>/dev/null || printf '3478')"
+	coturn_port="$(uci_get_default coturn.port '3478')"
+	coturn_port_valid=0
+	is_valid_port "$coturn_port" && coturn_port_valid=1
+	min_port="$(uci_get_default coturn.min_port '50000')"
+	max_port="$(uci_get_default coturn.max_port '60000')"
 
 	srv_running=0
 	turn_running=0
 	turn_pid=""
 	if [ -n "$svc_json" ] && [ "$svc_json" != "{}" ] && command -v jsonfilter >/dev/null 2>&1; then
-		[ "$(printf '%s' "$svc_json" | jsonfilter -e '@.crossdesk.instances.server.running' 2>/dev/null || true)" = "true" ] && srv_running=1
-		[ "$(printf '%s' "$svc_json" | jsonfilter -e '@.crossdesk.instances.coturn.running' 2>/dev/null || true)" = "true" ] && turn_running=1
-		turn_pid="$(printf '%s' "$svc_json" | jsonfilter -e '@.crossdesk.instances.coturn.pid' 2>/dev/null || true)"
+		[ "$(jget "$svc_json" '@.crossdesk.instances.server.running')" = "true" ] && srv_running=1
+		[ "$(jget "$svc_json" '@.crossdesk.instances.coturn.running')" = "true" ] && turn_running=1
+		turn_pid="$(jget "$svc_json" '@.crossdesk.instances.coturn.pid')"
+		case "$turn_pid" in ''|*[!0-9]*) turn_pid="" ;; esac
 	fi
 
+	diag_errors=0
+	diag_warnings=0
 	json_init
-	json_add_boolean ok 1
 	json_add_array checks
 
 	# 1. 信令服务与本地 /stats（严格解析 jsonfilter）
@@ -368,18 +641,27 @@ run_diagnose() {
 		add_diag_item "signal_service" "信令服务 (crossdesk_server)" "warn" \
 			"服务未启用 (enabled=0)" "请勾选“启用服务”并点击底部“保存并应用”。"
 	elif [ "$srv_running" -eq 1 ]; then
-		local_stats="$(curl -fsSk --max-time 2 --max-filesize 65536 "https://127.0.0.1:${server_port:-9099}/stats" 2>/dev/null | head -c 16384 || true)"
-		ver=""
-		if [ -n "$local_stats" ] && command -v jsonfilter >/dev/null 2>&1; then
-			ver="$(printf '%s' "$local_stats" | jsonfilter -e '@.server_version' 2>/dev/null || true)"
-		fi
-		if [ -n "$ver" ]; then
-			add_diag_item "signal_service" "信令服务 (crossdesk_server)" "ok" \
-				"运行正常，本地 ${server_port:-9099}/TCP /stats JSON 解析正常 (${ver})" ""
+		if [ "$server_port_valid" -ne 1 ]; then
+			add_diag_item "signal_service" "信令服务 (crossdesk_server)" "error" \
+				"crossdesk.main.server_port 配置无效 ('${server_port}')，无法访问本地 /stats" \
+				"请填写 1-65535 范围内的整数端口并重新保存应用。"
+		elif ! command -v curl >/dev/null 2>&1; then
+			add_diag_item "signal_service" "信令服务 (crossdesk_server)" "error" \
+				"进程在运行，但系统缺少 curl，无法访问本地 /stats" "请安装 curl 后重试自检。"
 		else
-			add_diag_item "signal_service" "信令服务 (crossdesk_server)" "warn" \
-				"进程在运行，但本地 https://127.0.0.1:${server_port:-9099}/stats 未返回有效 JSON" \
-				"请检查 /opt/crossdesk/log 确认监听端口与证书状态。"
+			local_stats="$(curl -fsSk --max-time 2 --max-filesize 65536 "https://127.0.0.1:${server_port}/stats" 2>/dev/null | head -c 16384 || true)"
+			ver=""
+			if [ -n "$local_stats" ] && command -v jsonfilter >/dev/null 2>&1; then
+				ver="$(jget "$local_stats" '@.server_version')"
+			fi
+			if [ -n "$ver" ]; then
+				add_diag_item "signal_service" "信令服务 (crossdesk_server)" "ok" \
+					"运行正常，本地 ${server_port}/TCP /stats JSON 解析正常 (${ver})" ""
+			else
+				add_diag_item "signal_service" "信令服务 (crossdesk_server)" "warn" \
+					"进程在运行，但本地 https://127.0.0.1:${server_port}/stats 未返回有效 JSON" \
+					"请检查 ${data_dir}/log 确认监听端口与证书状态。"
+			fi
 		fi
 	else
 		add_diag_item "signal_service" "信令服务 (crossdesk_server)" "error" \
@@ -393,36 +675,71 @@ run_diagnose() {
 	elif ! command -v turnserver >/dev/null 2>&1; then
 		add_diag_item "coturn_service" "TURN 中继 (coturn)" "error" \
 			"未安装 turnserver (coturn)" "请先安装 coturn 并停用系统默认 turnserver 服务。"
+	elif [ "$coturn_port_valid" -ne 1 ]; then
+		add_diag_item "coturn_service" "TURN 中继 (coturn)" "error" \
+			"crossdesk.coturn.port 配置无效 ('${coturn_port}')" "请填写 1-65535 范围内的整数端口并重新保存应用。"
 	elif [ "$turn_running" -eq 1 ]; then
-		ns_out="$(netstat -tulnp 2>/dev/null || netstat -tuln 2>/dev/null || true)"
-		tcp_ok=0
-		udp_ok=0
-		if printf '%s\n' "$ns_out" | awk -v p=":${coturn_port:-3478}" -v pid="${turn_pid:-}" '
-			$1 ~ /^tcp/ && $4 ~ (p "$") && (pid == "" || index($0, pid "/turnserver") > 0 || index($0, "turnserver") > 0) { found=1 }
-			END { exit(found ? 0 : 1) }
-		'; then
-			tcp_ok=1
-		fi
-		if printf '%s\n' "$ns_out" | awk -v p=":${coturn_port:-3478}" -v pid="${turn_pid:-}" '
-			$1 ~ /^udp/ && $4 ~ (p "$") && (pid == "" || index($0, pid "/turnserver") > 0 || index($0, "turnserver") > 0) { found=1 }
-			END { exit(found ? 0 : 1) }
-		'; then
-			udp_ok=1
-		fi
-		if [ "$tcp_ok" -eq 1 ] && [ "$udp_ok" -eq 1 ]; then
-			add_diag_item "coturn_service" "TURN 中继 (coturn)" "ok" \
-				"运行正常 (PID ${turn_pid:-unknown})，已同时监听 ${coturn_port:-3478}/TCP 与 UDP" ""
-		else
+		if ! command -v netstat >/dev/null 2>&1; then
 			add_diag_item "coturn_service" "TURN 中继 (coturn)" "warn" \
-				"coturn 运行中，但监听不完整 (TCP=${tcp_ok}, UDP=${udp_ok}, port=${coturn_port:-3478})" \
-				"请检查端口是否被占用及 /opt/crossdesk/log/coturn/turn.log。"
+				"coturn 运行中 (PID ${turn_pid:-unknown})，但系统缺少 netstat，无法校验 ${coturn_port}/TCP 与 UDP 监听" \
+				"可安装 net-tools 后重新自检，或手动确认端口监听。"
+		else
+			ns_out=""
+			ns_has_pid=0
+			if ns_out="$(netstat -tulnp 2>/dev/null)" && [ -n "$ns_out" ]; then
+				if printf '%s\n' "$ns_out" | awk '
+					$1 ~ /^(tcp|udp)/ {
+						n = split($0, f, /[ \t]+/)
+						if (f[n] ~ /^[0-9]+\//) { found = 1; exit }
+					}
+					END { exit(found ? 0 : 1) }
+				'; then
+					ns_has_pid=1
+				fi
+			else
+				ns_out="$(netstat -tuln 2>/dev/null || true)"
+			fi
+			if [ -z "$ns_out" ]; then
+				add_diag_item "coturn_service" "TURN 中继 (coturn)" "warn" \
+					"coturn 运行中 (PID ${turn_pid:-unknown})，但 netstat 未返回监听信息，无法校验 ${coturn_port}/TCP 与 UDP" \
+					"请手动运行 netstat -tulnp 检查端口监听。"
+			else
+				tcp_ok=0
+				udp_ok=0
+				netstat_has_listener "$ns_out" "tcp" "$coturn_port" "${turn_pid:-}" 0 && tcp_ok=1
+				netstat_has_listener "$ns_out" "udp" "$coturn_port" "${turn_pid:-}" 0 && udp_ok=1
+				if [ "$tcp_ok" -eq 1 ] && [ "$udp_ok" -eq 1 ]; then
+					if [ "$ns_has_pid" -eq 1 ] && [ -n "$turn_pid" ]; then
+						if netstat_has_listener "$ns_out" "tcp" "$coturn_port" "$turn_pid" 1 \
+							&& netstat_has_listener "$ns_out" "udp" "$coturn_port" "$turn_pid" 1; then
+							add_diag_item "coturn_service" "TURN 中继 (coturn)" "ok" \
+								"运行正常 (PID ${turn_pid})，已同时监听 ${coturn_port}/TCP 与 UDP，且端口归属 turnserver 进程" ""
+						else
+							add_diag_item "coturn_service" "TURN 中继 (coturn)" "warn" \
+								"已检测到 ${coturn_port}/TCP 与 UDP 监听，但监听进程与 turnserver (PID ${turn_pid}) 不一致或无法确认归属" \
+								"请检查端口是否被其他进程占用，并查看 ${data_dir}/log/coturn/turn.log。"
+						fi
+					elif [ -n "$turn_pid" ]; then
+						add_diag_item "coturn_service" "TURN 中继 (coturn)" "warn" \
+							"coturn 运行中 (PID ${turn_pid})，${coturn_port}/TCP 与 UDP 均在监听，但 netstat 输出不含 PID/Program 列，无法校验监听归属" \
+							"请手动运行 netstat -tulnp 或 ss -tulnpe 核对 PID ${turn_pid} 是否监听上述端口。"
+					else
+						add_diag_item "coturn_service" "TURN 中继 (coturn)" "ok" \
+							"运行正常，已同时监听 ${coturn_port}/TCP 与 UDP（netstat 未提供进程信息）" ""
+					fi
+				else
+					add_diag_item "coturn_service" "TURN 中继 (coturn)" "warn" \
+						"coturn 运行中 (PID ${turn_pid:-unknown})，但监听不完整 (TCP=${tcp_ok}, UDP=${udp_ok}, port=${coturn_port})" \
+						"请检查端口是否被占用及 ${data_dir}/log/coturn/turn.log。"
+				fi
+			fi
 		fi
 	else
 		add_diag_item "coturn_service" "TURN 中继 (coturn)" "error" \
 			"turnserver 已安装但 coturn 实例未运行" "请检查证书权限或系统日志中的 coturn 报错。"
 	fi
 
-	# 3. TLS 证书（notBefore + notAfter + 私钥配对）
+	# 3. TLS 证书（notBefore + notAfter + 私钥配对 + 自签根 CA）
 	if [ "$cert_mode" = "custom" ]; then
 		c_cert="$tls_cert"
 		c_key="$tls_key"
@@ -430,30 +747,37 @@ run_diagnose() {
 		c_cert="${data_dir}/certs/api.crossdesk.cn_bundle.crt"
 		c_key="${data_dir}/certs/api.crossdesk.cn.key"
 	fi
-	if [ -z "$c_cert" ] || [ ! -f "$c_cert" ] || [ ! -r "$c_cert" ]; then
+	if ! command -v openssl >/dev/null 2>&1; then
+		add_diag_item "tls_cert" "TLS 证书与私钥配对" "error" \
+			"系统缺少 openssl 工具，无法校验证书与私钥配对及有效期" "请安装 openssl-util 后重试自检。"
+	elif [ "$cert_mode" != "custom" ] && [ "$cert_mode" != "selfsigned" ]; then
+		add_diag_item "tls_cert" "TLS 证书与私钥配对" "error" \
+			"crossdesk.main.cert_mode 配置无效 ('${cert_mode}')" "请选择 selfsigned（自签）或 custom（自定义/ACME）。"
+	elif [ -z "$c_cert" ] || [ ! -f "$c_cert" ] || [ ! -r "$c_cert" ]; then
 		add_diag_item "tls_cert" "TLS 证书与私钥配对" "error" \
 			"证书文件不存在或不可读 (${c_cert:-未设置})" \
 			"如配合 MiniGate 可点击上方“一键填入”，自签模式请先启动一次服务。"
 	elif ! verify_cert_key_pair "$c_cert" "$c_key"; then
 		add_diag_item "tls_cert" "TLS 证书与私钥配对" "error" \
-			"证书与私钥不匹配或私钥不可读" "请核对证书链 fullchain.pem 与私钥 key.pem 路径是否同一套证书。"
+			"证书与私钥不匹配、私钥不可读或证书无法解析" "请核对证书链 fullchain.pem 与私钥 key.pem 路径是否同一套证书。"
+	elif [ "$cert_mode" = "selfsigned" ] && ! is_safe_ca_file "$data_dir" "${data_dir}/certs/api.crossdesk.cn_root.crt"; then
+		add_diag_item "tls_cert" "TLS 证书与私钥配对" "error" \
+			"自签根证书缺失、已过期、不具备 CA 能力或与服务器证书链不匹配" \
+			"请点击“重启服务”重新签发，并让客户端重新导入根证书。"
 	elif is_cert_not_yet_valid "$c_cert"; then
 		startdate="$(openssl x509 -in "$c_cert" -noout -startdate 2>/dev/null | sed 's/^notBefore=//' || true)"
 		add_diag_item "tls_cert" "TLS 证书与私钥配对" "error" \
 			"证书尚未生效 (notBefore=${startdate:-unknown})" "请核对路由器系统时间或重新签发证书。"
-	elif command -v openssl >/dev/null 2>&1 && ! openssl x509 -in "$c_cert" -checkend 0 -noout >/dev/null 2>&1; then
+	elif ! openssl x509 -in "$c_cert" -checkend 0 -noout >/dev/null 2>&1; then
 		enddate="$(openssl x509 -in "$c_cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)"
 		add_diag_item "tls_cert" "TLS 证书与私钥配对" "error" \
 			"证书已过期 (${enddate:-unknown})" "请触发 MiniGate/ACME 续签并点击“刷新证书副本”。"
-	elif command -v openssl >/dev/null 2>&1 && ! openssl x509 -in "$c_cert" -checkend 2592000 -noout >/dev/null 2>&1; then
+	elif ! openssl x509 -in "$c_cert" -checkend 2592000 -noout >/dev/null 2>&1; then
 		enddate="$(openssl x509 -in "$c_cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)"
 		add_diag_item "tls_cert" "TLS 证书与私钥配对" "warn" \
 			"证书即将在 30 天内过期 (${enddate:-unknown})" "请检查自动续签任务是否正常。"
 	else
-		enddate=""
-		if command -v openssl >/dev/null 2>&1; then
-			enddate="$(openssl x509 -in "$c_cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)"
-		fi
+		enddate="$(openssl x509 -in "$c_cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)"
 		add_diag_item "tls_cert" "TLS 证书与私钥配对" "ok" \
 			"证书与私钥配对有效${enddate:+，有效期至 ${enddate}}" ""
 	fi
@@ -477,7 +801,7 @@ run_diagnose() {
 	else
 		add_diag_item "external_ip" "公网 IP 实时探测与缓存" "error" \
 			"模式 ${ip_mode} 实时探测失败（当前缓存：${cached_ip:-空}）" \
-			"旁路由开代理请确认选 dns 模式并填好 DDNS 域名；主路由检查 wan_interface。"
+			"旁路由开代理请确认选 dns 模式并填好 DDNS 域名；主路由检查 wan_interface 与探测地址。"
 	fi
 
 	# 5. 域名 HTTPS 校验（路由器本地视角，不随 3xx 跳转）
@@ -485,35 +809,52 @@ run_diagnose() {
 		add_diag_item "public_https" "域名 HTTPS 本地核验（路由视角）" "warn" \
 			"未配置“对外公网域名 (DDNS)”" \
 			"强烈建议配合 MiniGate 配置 DDNS 域名，否则换 IP 后信令需重新连接。"
+	elif ! is_safe_public_host "$public_host"; then
+		add_diag_item "public_https" "域名 HTTPS 本地核验（路由视角）" "error" \
+			"对外公网域名配置包含非法字符 ('${public_host}')" \
+			"请填写纯域名或 IP（不要带 https://、端口、路径或空白）。"
+	elif [ "$server_port_valid" -ne 1 ]; then
+		add_diag_item "public_https" "域名 HTTPS 本地核验（路由视角）" "error" \
+			"信令端口配置无效，无法构造 HTTPS 校验地址" "请先修正 crossdesk.main.server_port。"
+	elif ! command -v curl >/dev/null 2>&1; then
+		add_diag_item "public_https" "域名 HTTPS 本地核验（路由视角）" "error" \
+			"系统缺少 curl，无法核验域名 HTTPS" "请安装 curl 后重试自检。"
 	else
 		url_host="$(format_url_host "$public_host")"
-		pub_tmp="/tmp/.cd-diag-pub.$$"
+		pub_tmp="$(mktemp /tmp/.cd-diag-pub.XXXXXX 2>/dev/null || printf '/tmp/.cd-diag-pub.%s' "$$")"
 		http_code="000"
+		https_checked=0
 		if [ "$cert_mode" = "custom" ]; then
-			http_code="$(curl -sS --max-time 4 --max-filesize 65536 -o "$pub_tmp" -w '%{http_code}' "https://${url_host}:${server_port:-9099}/stats" 2>/dev/null || printf '000')"
+			http_code="$(curl -sS --max-time 4 --max-filesize 65536 -o "$pub_tmp" -w '%{http_code}' "https://${url_host}:${server_port}/stats" 2>/dev/null || printf '000')"
+			https_checked=1
 		else
 			ca_file="${data_dir}/certs/api.crossdesk.cn_root.crt"
 			if is_safe_ca_file "$data_dir" "$ca_file"; then
-				http_code="$(curl -sS --max-time 4 --max-filesize 65536 --cacert "$ca_file" -o "$pub_tmp" -w '%{http_code}' "https://${url_host}:${server_port:-9099}/stats" 2>/dev/null || printf '000')"
+				http_code="$(curl -sS --max-time 4 --max-filesize 65536 --cacert "$ca_file" -o "$pub_tmp" -w '%{http_code}' "https://${url_host}:${server_port}/stats" 2>/dev/null || printf '000')"
+				https_checked=1
 			fi
 		fi
 		pub_ver=""
-		if [ "$http_code" = "200" ] && [ -s "$pub_tmp" ] && command -v jsonfilter >/dev/null 2>&1; then
+		if [ "$https_checked" -eq 1 ] && [ "$http_code" = "200" ] && [ -s "$pub_tmp" ] && command -v jsonfilter >/dev/null 2>&1; then
 			pub_ver="$(jsonfilter -i "$pub_tmp" -e '@.server_version' 2>/dev/null || true)"
 		fi
 		rm -f "$pub_tmp"
-		if [ "$http_code" = "200" ] && [ -n "$pub_ver" ]; then
+		if [ "$https_checked" -ne 1 ]; then
+			add_diag_item "public_https" "域名 HTTPS 本地核验（路由视角）" "error" \
+				"自签根证书不可用，无法按域名校验 HTTPS" \
+				"请先修复 TLS 证书状态并重启服务。"
+		elif [ "$http_code" = "200" ] && [ -n "$pub_ver" ]; then
 			add_diag_item "public_https" "域名 HTTPS 本地核验（路由视角）" "ok" \
-				"本机按域名访问 https://${url_host}:${server_port:-9099}/stats 返回 200 且 TLS 校验通过 (${pub_ver})" \
+				"本机按域名访问 https://${url_host}:${server_port}/stats 返回 200 且 TLS 校验通过 (${pub_ver})" \
 				"提示：该结果仅反映路由器本地回流/直连；外网实际穿透请在手机关闭 Wi-Fi 后用 4G/5G 实测。"
 		else
 			add_diag_item "public_https" "域名 HTTPS 本地核验（路由视角）" "warn" \
-				"本机访问 https://${url_host}:${server_port:-9099}/stats 未通过 (HTTP ${http_code})" \
+				"本机访问 https://${url_host}:${server_port}/stats 未通过 (HTTP ${http_code})" \
 				"旁路由请检查上级主路由端口转发；若主路由未开 NAT 回流，内网访问公网域名超时属正常，请改用手机 4G/5G 实测。"
 		fi
 	fi
 
-	# 6. 定时任务（精确核对配置、命令与残留）
+	# 6. 定时任务（精确核对配置、命令与残留，忽略整行注释）
 	case "$cron_interval" in
 		''|*[!0-9]*) cron_interval=5 ;;
 		*)
@@ -527,10 +868,8 @@ run_diagnose() {
 		[ "$cron_interval" -gt 0 ] && want_ip_cron=1
 		[ "$cron_reload_bool" -eq 1 ] && want_cert_cron=1
 	fi
+	want_tag_total=$((want_ip_cron + want_cert_cron))
 
-	has_ip_cron=0
-	has_cert_cron=0
-	tag_lines=0
 	ip_cron_prefix=""
 	case "$cron_interval" in
 		0) ip_cron_prefix="" ;;
@@ -538,86 +877,327 @@ run_diagnose() {
 		60) ip_cron_prefix="0 * * * *" ;;
 		120|180|240|360|480|720) ip_cron_prefix="0 */$((cron_interval / 60)) * * *" ;;
 		1440) ip_cron_prefix="0 0 * * *" ;;
-		*) [ "$cron_interval" -gt 0 ] && [ "$cron_interval" -lt 60 ] && ip_cron_prefix="*/5 * * * *" || ip_cron_prefix="0 * * * *" ;;
+		*) if [ "$cron_interval" -gt 0 ] && [ "$cron_interval" -lt 60 ]; then ip_cron_prefix="*/5 * * * *"; else ip_cron_prefix="0 * * * *"; fi ;;
 	esac
+
+	active_cron=""
 	if [ -f "$CRON_FILE" ] && [ -r "$CRON_FILE" ]; then
-		tag_lines="$(grep -c -F "$CRON_TAG" "$CRON_FILE" 2>/dev/null || true)"
+		active_cron="$(grep -v '^[[:space:]]*#' "$CRON_FILE" 2>/dev/null || true)"
+	fi
+	tag_lines=0
+	if [ -n "$active_cron" ]; then
+		tag_lines="$(printf '%s\n' "$active_cron" | grep -c -F "$CRON_TAG" 2>/dev/null || true)"
 		case "$tag_lines" in ''|*[!0-9]*) tag_lines=0 ;; esac
-		if [ -n "$ip_cron_prefix" ] && grep -F "${ip_cron_prefix} ${IP_SYNC_SCRIPT} --sync" "$CRON_FILE" | grep -q -F "$CRON_TAG"; then
+	fi
+	expected_ip_line=""
+	if [ -n "$ip_cron_prefix" ]; then
+		expected_ip_line="${ip_cron_prefix} ${IP_SYNC_SCRIPT} --sync >/dev/null 2>&1 ${CRON_TAG}"
+	fi
+	expected_cert_line="20 3 * * * /etc/init.d/crossdesk reload_certs >/dev/null 2>&1 ${CRON_TAG}"
+
+	has_ip_cron=0
+	has_cert_cron=0
+	if [ -n "$active_cron" ]; then
+		if [ -n "$expected_ip_line" ] && printf '%s\n' "$active_cron" | grep -q -F -x "$expected_ip_line" 2>/dev/null; then
 			has_ip_cron=1
 		fi
-		if grep -F "20 3 * * * /etc/init.d/crossdesk reload_certs" "$CRON_FILE" | grep -q -F "$CRON_TAG"; then
+		if printf '%s\n' "$active_cron" | grep -q -F -x "$expected_cert_line" 2>/dev/null; then
 			has_cert_cron=1
 		fi
 	fi
 
-	if [ "$want_ip_cron" -eq "$has_ip_cron" ] && [ "$want_cert_cron" -eq "$has_cert_cron" ]; then
-		if [ "$want_ip_cron" -eq 0 ] && [ "$want_cert_cron" -eq 0 ] && [ "$tag_lines" -gt 0 ]; then
-			add_diag_item "cron_jobs" "定时同步与证书任务" "warn" \
-				"当前已关闭定时托管，但 /etc/crontabs/root 仍存在 ${tag_lines} 条旧记录" \
-				"请点击“重启服务”或“停止”重新清理托管定时任务。"
-		elif [ "$want_ip_cron" -eq 0 ] && [ "$want_cert_cron" -eq 0 ]; then
+	if [ "$want_ip_cron" -eq "$has_ip_cron" ] && [ "$want_cert_cron" -eq "$has_cert_cron" ] && [ "$tag_lines" -eq "$want_tag_total" ]; then
+		if [ "$want_tag_total" -eq 0 ]; then
 			add_diag_item "cron_jobs" "定时同步与证书任务" "ok" \
 				"当前配置无需托管定时任务，任务表无残留" ""
 		else
 			add_diag_item "cron_jobs" "定时同步与证书任务" "ok" \
 				"已在 /etc/crontabs/root 准确配置托管任务（IP同步=${has_ip_cron}, 证书重载=${has_cert_cron}）" ""
 		fi
+	elif [ "$want_tag_total" -eq 0 ] && [ "$tag_lines" -gt 0 ]; then
+		add_diag_item "cron_jobs" "定时同步与证书任务" "warn" \
+			"当前已关闭定时托管，但 /etc/crontabs/root 仍存在 ${tag_lines} 条旧记录" \
+			"请点击“重启服务”或“停止”重新清理托管定时任务。"
 	else
 		add_diag_item "cron_jobs" "定时同步与证书任务" "warn" \
-			"实际定时任务与当前设置不一致（期望 IP=${want_ip_cron}/证书=${want_cert_cron}，实际 IP=${has_ip_cron}/证书=${has_cert_cron}）" \
+			"实际定时任务与当前设置不一致（期望 IP=${want_ip_cron}/证书=${want_cert_cron}/总条数=${want_tag_total}，实际 IP=${has_ip_cron}/证书=${has_cert_cron}/总条数=${tag_lines}）" \
 			"请点击“重启服务”重新写入托管定时任务。"
 	fi
 
 	# 7. 防火墙规则实际挂载与校验
 	if is_true "$fw_en"; then
-		fw_registered=0
-		if printf '%s' "$svc_json" | grep -q 'CrossDesk-Signal'; then
-			fw_registered=1
-		fi
-		if command -v fw4 >/dev/null 2>&1; then
-			if ! fw4 check >/dev/null 2>&1; then
-				add_diag_item "firewall" "防火墙规则与校验" "error" \
-					"fw4 check 返回异常" "请 SSH 运行 fw4 check 排查防火墙配置。"
-			elif [ "$enabled_bool" -eq 1 ] && [ "$fw_registered" -eq 0 ]; then
+		if [ "$enabled_bool" -eq 0 ]; then
+			add_diag_item "firewall" "防火墙规则与校验" "warn" \
+				"服务未启用，CrossDesk 防火墙规则尚未注册" \
+				"启用服务并启动后，procd 会自动向防火墙注册信令与 TURN 放行规则。"
+		elif [ "$server_port_valid" -ne 1 ]; then
+			add_diag_item "firewall" "防火墙规则与校验" "error" \
+				"信令端口无效，无法校验 CrossDesk 防火墙规则" "请先修正 crossdesk.main.server_port。"
+		else
+			fw_data_json="$(ubus call service get_data '{"type":"firewall"}' 2>/dev/null || true)"
+			fw_query_ok=0
+			if [ -n "$fw_data_json" ] && command -v jsonfilter >/dev/null 2>&1 \
+				&& printf '%s' "$fw_data_json" | jsonfilter -e '@' >/dev/null 2>&1; then
+				fw_query_ok=1
+			fi
+
+			if [ "$fw_query_ok" -ne 1 ]; then
 				add_diag_item "firewall" "防火墙规则与校验" "warn" \
-					"fw4 check 通过，但 procd 中未检测到 CrossDesk 防火墙规则" \
-					"请点击“重启服务”重新向 fw4 注册规则。"
+					"无法从 procd 查询已注册的防火墙数据 (ubus call service get_data '{\"type\":\"firewall\"}')" \
+					"请确认 procd 的 service get_data 与 jsonfilter 可用，并点击“重启服务”重新注册规则。"
 			else
-				nft_ok=1
-				if command -v nft >/dev/null 2>&1 && [ "$enabled_bool" -eq 1 ]; then
-					if ! nft list table inet fw4 2>/dev/null | grep -q "${server_port:-9099}"; then
-						nft_ok=0
-					fi
+				fw_missing=""
+				if ! check_fw_rule "$fw_data_json" "crossdesk.server.firewall[0]" \
+					"CrossDesk-Signal" "$fw_zone" "tcp" "$server_port"; then
+					fw_missing="${fw_missing} CrossDesk-Signal"
 				fi
-				if [ "$nft_ok" -eq 1 ]; then
+				coturn_fw_expected=0
+				if [ "$coturn_enabled" -eq 1 ] && command -v turnserver >/dev/null 2>&1; then
+					coturn_fw_expected=1
+				fi
+				if [ "$coturn_fw_expected" -eq 1 ] && is_valid_port "$min_port" && is_valid_port "$max_port" && [ "$min_port" -le "$max_port" ]; then
+					if ! check_fw_rule "$fw_data_json" "crossdesk.coturn.firewall[0]" \
+						"CrossDesk-TURN-TCP" "$fw_zone" "tcp" "$coturn_port"; then
+						fw_missing="${fw_missing} CrossDesk-TURN-TCP"
+					fi
+					if ! check_fw_rule "$fw_data_json" "crossdesk.coturn.firewall[1]" \
+						"CrossDesk-TURN-UDP" "$fw_zone" "udp" "$coturn_port"; then
+						fw_missing="${fw_missing} CrossDesk-TURN-UDP"
+					fi
+					if ! check_fw_rule "$fw_data_json" "crossdesk.coturn.firewall[2]" \
+						"CrossDesk-TURN-Relay" "$fw_zone" "udp" "${min_port}-${max_port}"; then
+						fw_missing="${fw_missing} CrossDesk-TURN-Relay"
+					fi
+				elif [ "$coturn_fw_expected" -eq 1 ]; then
+					fw_missing="${fw_missing} CrossDesk-TURN-TCP CrossDesk-TURN-UDP CrossDesk-TURN-Relay(端口范围无效)"
+				fi
+
+				if [ -n "$fw_missing" ]; then
+					if command -v fw4 >/dev/null 2>&1 && ! fw4 check >/dev/null 2>&1; then
+						add_diag_item "firewall" "防火墙规则与校验" "error" \
+							"fw4 check 返回异常，且 procd 中未检测到完整 CrossDesk 规则（缺少:${fw_missing}）" \
+							"请 SSH 运行 fw4 check 排查防火墙配置，并点击“重启服务”重新注册规则。"
+					else
+						add_diag_item "firewall" "防火墙规则与校验" "warn" \
+							"procd 中未检测到完整且匹配当前配置的 CrossDesk 防火墙规则（缺少:${fw_missing}）" \
+							"请核对防火墙区域 (${fw_zone}) 与端口/中继范围配置，并点击“重启服务”重新注册。"
+					fi
+				elif command -v fw4 >/dev/null 2>&1; then
+					if ! fw4 check >/dev/null 2>&1; then
+						add_diag_item "firewall" "防火墙规则与校验" "error" \
+							"fw4 check 返回异常" "请 SSH 运行 fw4 check 排查防火墙配置。"
+					elif ! command -v nft >/dev/null 2>&1; then
+						add_diag_item "firewall" "防火墙规则与校验" "warn" \
+							"procd 已注册完整规则且 fw4 check 通过，但系统缺少 nft 工具，无法核验运行中的规则集" \
+							"请安装 nft 工具后重试，或手动确认防火墙已加载并放行所需端口。"
+					else
+						nft_out="$(nft list table inet fw4 2>/dev/null || true)"
+						if [ -z "$nft_out" ]; then
+							add_diag_item "firewall" "防火墙规则与校验" "warn" \
+								"procd 已注册完整规则且 fw4 check 通过，但 nft 未返回 inet fw4 规则表，无法确认运行表" \
+								"请确认防火墙已加载并放行所需端口，或点击“重启服务”重新加载。"
+						else
+							nft_ok=1
+							nft_missing=""
+							if ! nft_rule_present "$nft_out" "ubus:crossdesk[server] rule 0" "tcp" "$server_port"; then
+								nft_ok=0
+								nft_missing="${nft_missing} CrossDesk-Signal(${server_port}/TCP)"
+							fi
+							if [ "$coturn_fw_expected" -eq 1 ]; then
+								if ! nft_rule_present "$nft_out" "ubus:crossdesk[coturn] rule 0" "tcp" "$coturn_port"; then
+									nft_ok=0
+									nft_missing="${nft_missing} CrossDesk-TURN-TCP(${coturn_port}/TCP)"
+								fi
+								if ! nft_rule_present "$nft_out" "ubus:crossdesk[coturn] rule 1" "udp" "$coturn_port"; then
+									nft_ok=0
+									nft_missing="${nft_missing} CrossDesk-TURN-UDP(${coturn_port}/UDP)"
+								fi
+								if ! nft_rule_present "$nft_out" "ubus:crossdesk[coturn] rule 2" "udp" "${min_port}-${max_port}"; then
+									nft_ok=0
+									nft_missing="${nft_missing} CrossDesk-TURN-Relay(${min_port}-${max_port}/UDP)"
+								fi
+							fi
+							if [ "$nft_ok" -eq 1 ]; then
+								fw_desc="CrossDesk-Signal"
+								[ "$coturn_fw_expected" -eq 1 ] && fw_desc="${fw_desc}、CrossDesk-TURN-TCP/UDP/Relay"
+								add_diag_item "firewall" "防火墙规则与校验" "ok" \
+									"已注册完整 procd 防火墙规则（${fw_desc}，${fw_zone} 区），fw4 check 与运行中 nft 规则核验通过" ""
+							else
+								add_diag_item "firewall" "防火墙规则与校验" "warn" \
+									"procd 已注册完整规则且 fw4 check 通过，但运行表未命中对应 CrossDesk 规则:${nft_missing}" \
+									"请核对 firewall_zone (${fw_zone}) 与宿主机防火墙状态，或点击“重启服务”重新加载。"
+							fi
+						fi
+					fi
+				elif command -v fw3 >/dev/null 2>&1; then
+					fw_desc="CrossDesk-Signal"
+					[ "$coturn_fw_expected" -eq 1 ] && fw_desc="${fw_desc}、CrossDesk-TURN-TCP/UDP/Relay"
 					add_diag_item "firewall" "防火墙规则与校验" "ok" \
-						"已注册 procd 防火墙规则 (${fw_zone} 区)，fw4 规则集核验通过" ""
+						"已向 procd 注册完整规则（${fw_desc}，${fw_zone} 区，fw3 环境）" ""
 				else
 					add_diag_item "firewall" "防火墙规则与校验" "warn" \
-						"procd 已注册规则且 fw4 check 通过，但运行表未命中 ${server_port:-9099}（检查入站区域是否为有效 fw4 zone）" \
-						"请核对 firewall_zone 配置，或点击“重启服务”。"
+						"已通过 procd 注册完整规则，但未检测到 fw4 或 fw3 命令，无法确认防火墙后端是否已加载" \
+						"请手动确认路由器防火墙已放行所需端口。"
 				fi
 			fi
-		elif command -v fw3 >/dev/null 2>&1; then
-			if [ "$enabled_bool" -eq 1 ] && [ "$fw_registered" -eq 0 ]; then
-				add_diag_item "firewall" "防火墙规则与校验" "warn" \
-					"fw3 环境，但 procd 中未检测到 CrossDesk 防火墙规则" "请点击“重启服务”重新注册。"
-			else
-				add_diag_item "firewall" "防火墙规则与校验" "ok" \
-					"已注册 procd 防火墙规则 (${fw_zone} 区，fw3 环境)" ""
-			fi
-		else
-			add_diag_item "firewall" "防火墙规则与校验" "warn" \
-				"未检测到 fw4 或 fw3 命令" "请手动确认路由器防火墙已放行所需端口。"
 		fi
 	else
 		add_diag_item "firewall" "防火墙规则与校验" "warn" \
 			"已关闭自动防火墙放行规则 (firewall_enable=0)" \
-			"请确保已手动放行 ${server_port:-9099}/tcp、${coturn_port:-3478}/tcp+udp 及中继 UDP 端口。"
+			"请确保已手动放行 ${server_port}/tcp、${coturn_port}/tcp+udp 及中继 UDP 端口。"
 	fi
 
 	json_close_array
+	diag_ok=1
+	[ "$diag_errors" -eq 0 ] || diag_ok=0
+	json_add_boolean ok "$diag_ok"
+	json_add_int errors "$diag_errors"
+	json_add_int warnings "$diag_warnings"
+	json_dump
+}
+
+sync_ip_action() {
+	sync_ok=0
+	sync_status="error"
+	sync_message=""
+	sync_rc=0
+	sync_state=""
+
+	if [ ! -x "$IP_SYNC_SCRIPT" ]; then
+		sync_status="unavailable"
+		sync_message="未找到可执行的 IP 同步脚本 (${IP_SYNC_SCRIPT})"
+	else
+		sync_out="$("$IP_SYNC_SCRIPT" --sync 2>/dev/null)"
+		sync_rc=$?
+		sync_state="$(printf '%s\n' "$sync_out" | head -n 1 | tr -d ' \t\r\n')"
+		case "$sync_rc" in
+			0)
+				sync_ok=1
+				if [ "$sync_state" = "unchanged" ]; then
+					sync_status="unchanged"
+					sync_message="公网 IP 未变化，无需重载 coturn"
+				else
+					sync_status="${sync_state:-updated}"
+					sync_message="公网 IP 已同步并重载 coturn"
+				fi
+				;;
+			2)
+				sync_status="disabled"
+				sync_message="CrossDesk 服务未启用 (enabled=0)，未执行公网 IP 同步"
+				;;
+			3)
+				sync_status="not-running"
+				sync_message="CrossDesk 服务未运行，无法重载 coturn"
+				;;
+			4)
+				sync_status="busy"
+				sync_message="已有公网 IP 同步任务正在运行，请稍后重试"
+				;;
+			5)
+				sync_status="resolve-failed"
+				sync_message="无法解析到有效的公网 IPv4，请检查公网 IP 获取模式、探测地址或日志"
+				;;
+			6)
+				sync_status="reload-failed"
+				sync_message="检测到公网 IP 变化，但重载 coturn 失败，请检查日志与证书"
+				;;
+			*)
+				sync_status="error"
+				sync_message="IP 同步脚本执行失败（退出码 ${sync_rc}）"
+				;;
+		esac
+	fi
+
+	external_ip=""
+	if [ -f "$STATE_IP_FILE" ] && [ -r "$STATE_IP_FILE" ]; then
+		external_ip="$(tr -d ' \t\r\n' < "$STATE_IP_FILE" 2>/dev/null || true)"
+	fi
+	if [ "$sync_ok" -eq 1 ] && [ -n "$external_ip" ]; then
+		sync_message="${sync_message}（当前公网 IP: ${external_ip}）"
+	fi
+
+	json_init
+	json_add_boolean ok "$sync_ok"
+	json_add_string status "$sync_status"
+	json_add_string message "$sync_message"
+	json_add_string external_ip "${external_ip:-}"
+	json_dump
+}
+
+reload_certs_action() {
+	reload_ok=0
+	reload_status="error"
+	reload_message=""
+
+	if [ ! -x /etc/init.d/crossdesk ]; then
+		reload_status="unavailable"
+		reload_message="未找到 /etc/init.d/crossdesk 服务脚本"
+	else
+		reload_rc=0
+		/etc/init.d/crossdesk reload_certs >/dev/null 2>&1
+		reload_rc=$?
+		case "$reload_rc" in
+			0)
+				reload_ok=1
+				reload_status="reloaded"
+				reload_message="已刷新 coturn 证书副本并发送 SIGUSR2 重载信号"
+				;;
+			2)
+				reload_status="disabled"
+				reload_message="CrossDesk 服务未启用 (enabled=0)，未刷新证书"
+				;;
+			3)
+				reload_status="not-running"
+				reload_message="coturn 未运行，或 ubus/jsonfilter 不可用，无法检查运行状态"
+				;;
+			4)
+				reload_status="cert-failed"
+				reload_message="证书与私钥校验失败，或无法更新 coturn 证书副本"
+				;;
+			5)
+				reload_status="signal-failed"
+				reload_message="证书副本已更新，但向 coturn 发送 SIGUSR2 信号失败"
+				;;
+			*)
+				reload_status="error"
+				reload_message="刷新证书脚本执行失败（退出码 ${reload_rc}）"
+				;;
+		esac
+	fi
+
+	json_init
+	json_add_boolean ok "$reload_ok"
+	json_add_string status "$reload_status"
+	json_add_string message "$reload_message"
+	json_dump
+}
+
+restart_action() {
+	restart_ok=0
+	restart_status="error"
+	restart_message=""
+
+	if [ ! -x /etc/init.d/crossdesk ]; then
+		restart_status="unavailable"
+		restart_message="未找到 /etc/init.d/crossdesk 服务脚本"
+	else
+		restart_rc=0
+		/etc/init.d/crossdesk restart >/dev/null 2>&1
+		restart_rc=$?
+		if [ "$restart_rc" -eq 0 ]; then
+			restart_ok=1
+			restart_status="restarted"
+			restart_message="CrossDesk 服务已重启"
+		else
+			restart_status="failed"
+			restart_message="CrossDesk 服务重启失败（退出码 ${restart_rc}），请查看服务日志"
+		fi
+	fi
+
+	json_init
+	json_add_boolean ok "$restart_ok"
+	json_add_string status "$restart_status"
+	json_add_string message "$restart_message"
 	json_dump
 }
 
@@ -637,37 +1217,13 @@ case "${1:-}" in
 				get_root_ca
 				;;
 			sync_ip)
-				ok=0
-				if [ -x "$IP_SYNC_SCRIPT" ] && "$IP_SYNC_SCRIPT" --sync >/dev/null 2>&1; then
-					ok=1
-				fi
-				external_ip=""
-				if [ -f "$STATE_IP_FILE" ] && [ -r "$STATE_IP_FILE" ]; then
-					external_ip="$(tr -d ' \t\r\n' < "$STATE_IP_FILE" 2>/dev/null || true)"
-				fi
-				json_init
-				json_add_boolean ok "$ok"
-				json_add_string external_ip "${external_ip:-}"
-				json_dump
+				sync_ip_action
 				;;
 			reload_certs)
-				ok=0
-				if [ -x /etc/init.d/crossdesk ] && /etc/init.d/crossdesk reload_certs >/dev/null 2>&1; then
-					ok=1
-				fi
-				json_init
-				json_add_boolean ok "$ok"
-				json_dump
+				reload_certs_action
 				;;
 			restart)
-				ok=0
-				if [ -x /etc/init.d/crossdesk ]; then
-					(/etc/init.d/crossdesk restart >/dev/null 2>&1 &)
-					ok=1
-				fi
-				json_init
-				json_add_boolean ok "$ok"
-				json_dump
+				restart_action
 				;;
 			*)
 				printf '{"error":"unknown method"}\n'

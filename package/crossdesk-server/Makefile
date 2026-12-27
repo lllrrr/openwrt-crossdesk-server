@@ -1,7 +1,8 @@
 #
 # Copyright (C) 2026 OpenWrt CrossDesk Server Contributors
 #
-# This is free software, licensed under the MIT License.
+# This is free software, licensed under the GNU Lesser General Public License v3.0 only.
+# The bundled upstream crossdesk-server sources are LGPL-3.0-only as well.
 #
 
 include $(TOPDIR)/rules.mk
@@ -19,9 +20,10 @@ else
 endif
 PKG_BUILD_DIR:=$(BUILD_DIR)/crossdesk-server-$(PKG_VERSION)
 
-PKG_LICENSE:=GPL-3.0-only
+PKG_LICENSE:=LGPL-3.0-only
 PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=OpenWrt CrossDesk Contributors
+PKG_BUILD_DEPENDS:=nlohmannjson websocketpp
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -30,7 +32,8 @@ define Package/crossdesk-server
   CATEGORY:=Network
   TITLE:=CrossDesk signaling server and coturn integration
   URL:=https://github.com/kunkundi/crossdesk-server
-  DEPENDS:=@(aarch64||x86_64) +ca-bundle +openssl-util +curl +jsonfilter
+  DEPENDS:=@(aarch64||x86_64) +ca-bundle +openssl-util +curl +jsonfilter \
+	+libstdcpp +libsqlite3 +libopenssl
 endef
 
 define Package/crossdesk-server/description
@@ -61,13 +64,55 @@ endef
 else
 define Build/Compile
 	$(INSTALL_DIR) $(PKG_BUILD_DIR)/build
-	@echo "Compiling crossdesk_server with SDK toolchain (requires OpenSSL >= 3.2 for Argon2id, sqlite3, spdlog, asio, nlohmann_json, websocketpp)..."
+	@missing_headers=""; \
+	for h in asio.hpp spdlog/spdlog.h nlohmann/json.hpp websocketpp/config/asio_no_tls.hpp sqlite3.h openssl/opensslv.h; do \
+		[ -f "$(STAGING_DIR)/usr/include/$$h" ] || missing_headers="$$missing_headers $$h"; \
+	done; \
+	if [ -n "$$missing_headers" ]; then \
+		echo "ERROR: crossdesk-server: missing staging headers:$$missing_headers"; \
+		echo "  Provide header-only asio and spdlog (not available in the OpenWrt feed), and enable nlohmannjson/websocketpp/libsqlite3/libopenssl."; \
+		echo "  See crossdesk-server/BUILD.md; alternatively pass CROSSDESK_PREBUILT_BIN=/path/to/crossdesk_server."; \
+		exit 1; \
+	fi
+	@missing_libs=""; \
+	for l in libsqlite3.so libssl.so libcrypto.so; do \
+		[ -e "$(STAGING_DIR)/usr/lib/$$l" ] || missing_libs="$$missing_libs $$l"; \
+	done; \
+	if [ -n "$$missing_libs" ]; then \
+		echo "ERROR: crossdesk-server: missing staged libraries:$$missing_libs"; \
+		echo "  Ensure libsqlite3 and libopenssl are enabled in the SDK configuration."; \
+		exit 1; \
+	fi
+	@hdr="$(STAGING_DIR)/usr/include/openssl/opensslv.h"; \
+	major="$$(awk '/^#[[:space:]]*define[[:space:]]+OPENSSL_VERSION_MAJOR[[:space:]]+/ { print $$NF; exit }' "$$hdr" 2>/dev/null | tr -d '\r')"; \
+	minor="$$(awk '/^#[[:space:]]*define[[:space:]]+OPENSSL_VERSION_MINOR[[:space:]]+/ { print $$NF; exit }' "$$hdr" 2>/dev/null | tr -d '\r')"; \
+	legacy="$$(awk '/^#[[:space:]]*define[[:space:]]+OPENSSL_VERSION_NUMBER[[:space:]]+0x/ { print $$NF; exit }' "$$hdr" 2>/dev/null | tr -d 'Ll \t\r')"; \
+	openssl_ok=0; \
+	case "$$major:$$minor" in \
+		[0-9]*:[0-9]*) \
+			if [ "$$major" -gt 3 ] 2>/dev/null || { [ "$$major" -eq 3 ] 2>/dev/null && [ "$$minor" -ge 2 ] 2>/dev/null; }; then \
+				openssl_ok=1; \
+			fi; \
+			;; \
+	esac; \
+	if [ "$$openssl_ok" -ne 1 ]; then \
+		case "$$legacy" in \
+			0x[0-9A-Fa-f]*) \
+				if [ "$$((legacy))" -ge 807403520 ]; then openssl_ok=1; fi; \
+				;; \
+		esac; \
+	fi; \
+	if [ "$$openssl_ok" -ne 1 ]; then \
+		echo "ERROR: crossdesk-server requires OpenSSL >= 3.2 for Argon2id (EVP_KDF ARGON2ID), but staged opensslv.h reports major='$$major' minor='$$minor' version='$$legacy'"; \
+		exit 1; \
+	fi
+	@echo "Compiling crossdesk_server with SDK toolchain (header-only spdlog, OpenSSL >= 3.2 Argon2id, sqlite3, asio, nlohmann_json, websocketpp)..."
 	$(TARGET_CXX) $(TARGET_CXXFLAGS) $(TARGET_CPPFLAGS) -std=c++17 -O2 -DNDEBUG -fPIC -pthread \
 		-DASIO_STANDALONE -DASIO_HAS_STD_TYPE_TRAITS \
 		-DASIO_HAS_STD_SHARED_PTR -DASIO_HAS_STD_ADDRESSOF -DASIO_HAS_STD_ATOMIC \
 		-DASIO_HAS_STD_CHRONO -DASIO_HAS_CSTDINT -DASIO_HAS_STD_ARRAY \
 		-DASIO_HAS_STD_SYSTEM_ERROR -D_WEBSOCKETPP_CPP11_STL_ -DSIGNAL_LOGGER \
-		-DSPDLOG_COMPILED_LIB -DCROSSDESK_SERVER_VERSION=\"v$(PKG_VERSION)\" \
+		-DCROSSDESK_SERVER_VERSION=\"v$(PKG_VERSION)\" \
 		-I$(PKG_BUILD_DIR)/src \
 		-I$(PKG_BUILD_DIR)/src/common \
 		-I$(PKG_BUILD_DIR)/src/log \
@@ -89,7 +134,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/src/presence_manager.cpp \
 		$(PKG_BUILD_DIR)/src/signal_server.cpp \
 		$(PKG_BUILD_DIR)/src/resource_monitor.cpp \
-		$(TARGET_LDFLAGS) -lspdlog -lsqlite3 -lssl -lcrypto -pthread \
+		$(TARGET_LDFLAGS) -lsqlite3 -lssl -lcrypto -pthread \
 		-o $(PKG_BUILD_DIR)/build/crossdesk_server
 endef
 endif

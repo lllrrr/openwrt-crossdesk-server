@@ -36,6 +36,360 @@ log_err() {
 	logger -t crossdesk -p daemon.err "$*"
 }
 
+fail_start() {
+	log_err "$*"
+	return 1
+}
+
+is_valid_port() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "${1:-0}" -ge 1 ] 2>/dev/null && [ "${1:-0}" -le 65535 ] 2>/dev/null
+}
+
+is_ipv4_literal() {
+	_ip4="$1"
+	case "$_ip4" in
+		*[!0-9.]*|""|.*|*.|*..*) return 1 ;;
+	esac
+	_ip4_saved_ifs="$IFS"
+	IFS="."
+	set -- $_ip4
+	IFS="$_ip4_saved_ifs"
+	[ "$#" -eq 4 ] || return 1
+	for _ip4_oct in "$1" "$2" "$3" "$4"; do
+		[ -n "$_ip4_oct" ] || return 1
+		[ "$_ip4_oct" -ge 0 ] 2>/dev/null && [ "$_ip4_oct" -le 255 ] 2>/dev/null || return 1
+	done
+	return 0
+}
+
+_ipv6_part_group_count() {
+	_ipv6_part="$1"
+	_ipv6_allow_v4="${2:-1}"
+	IPV6_PART_GROUPS=0
+	[ -n "$_ipv6_part" ] || return 0
+	_ipv6_saved_ifs="$IFS"
+	IFS=":"
+	set -- $_ipv6_part
+	IFS="$_ipv6_saved_ifs"
+	_ipv6_seg_count=$#
+	_ipv6_seg_idx=0
+	for _ipv6_seg in "$@"; do
+		_ipv6_seg_idx=$((_ipv6_seg_idx + 1))
+		case "$_ipv6_seg" in
+			"") return 1 ;;
+			*.*)
+				[ "$_ipv6_allow_v4" = "1" ] || return 1
+				[ "$_ipv6_seg_idx" -eq "$_ipv6_seg_count" ] || return 1
+				is_ipv4_literal "$_ipv6_seg" || return 1
+				IPV6_PART_GROUPS=$((IPV6_PART_GROUPS + 2))
+				;;
+			*)
+				case "$_ipv6_seg" in
+					*[!0-9a-fA-F]*|?????*) return 1 ;;
+				esac
+				IPV6_PART_GROUPS=$((IPV6_PART_GROUPS + 1))
+				;;
+		esac
+	done
+	return 0
+}
+
+is_ipv6_literal() {
+	_ipv6="$1"
+	case "$_ipv6" in
+		*:*:*) ;;
+		*) return 1 ;;
+	esac
+	case "$_ipv6" in
+		*[!0-9a-fA-F:.]*|*:::*) return 1 ;;
+	esac
+	_ipv6_rest="${_ipv6#*::}"
+	case "$_ipv6_rest" in
+		*::*) return 1 ;;
+	esac
+
+	_ipv6_has_comp=0
+	case "$_ipv6" in
+		*::*)
+			_ipv6_has_comp=1
+			_ipv6_left="${_ipv6%%::*}"
+			_ipv6_right="${_ipv6#*::}"
+			;;
+		*)
+			_ipv6_left="$_ipv6"
+			_ipv6_right=""
+			;;
+	esac
+
+	if [ "$_ipv6_has_comp" -eq 1 ]; then
+		_ipv6_part_group_count "$_ipv6_left" 0 || return 1
+		_ipv6_left_groups="$IPV6_PART_GROUPS"
+		_ipv6_part_group_count "$_ipv6_right" 1 || return 1
+		[ $((_ipv6_left_groups + IPV6_PART_GROUPS)) -le 7 ]
+		return $?
+	fi
+	_ipv6_part_group_count "$_ipv6" 1 || return 1
+	[ "$IPV6_PART_GROUPS" -eq 8 ]
+}
+
+is_valid_san_token() {
+	[ -n "${1:-}" ] || return 1
+	[ "${#1}" -le 253 ] || return 1
+	case "$1" in
+		*[!0-9A-Za-z._:-]*) return 1 ;;
+	esac
+	return 0
+}
+
+is_valid_domain_name() {
+	_dom="$1"
+	is_valid_san_token "$_dom" || return 1
+	case "$_dom" in
+		*:*|.*|*.|-*|*-|*..*) return 1 ;;
+	esac
+	# Reject all-numeric dotted strings (invalid IPv4 literals are not DNS names).
+	case "$_dom" in
+		*[!0-9.]*) ;;
+		*) return 1 ;;
+	esac
+	_dom_saved_ifs="$IFS"
+	IFS="."
+	set -f
+	set -- $_dom
+	IFS="$_dom_saved_ifs"
+	[ "$#" -ge 1 ] || { set +f; return 1; }
+	for _dom_label in "$@"; do
+		case "$_dom_label" in
+			''|-*|*-|*[!0-9A-Za-z._-]*) set +f; return 1 ;;
+		esac
+		[ "${#_dom_label}" -le 63 ] || { set +f; return 1; }
+	done
+	set +f
+	return 0
+}
+
+is_safe_public_host() {
+	_host="$1"
+	[ -n "$_host" ] || return 1
+	[ "${#_host}" -le 253 ] || return 1
+	case "$_host" in
+		*[!0-9A-Za-z._:-]*) return 1 ;;
+	esac
+	case "$_host" in
+		-*|.*|*.|*..*) return 1 ;;
+	esac
+	case "$_host" in
+		*:*)
+			is_ipv6_literal "$_host"
+			return $?
+			;;
+	esac
+	case "$_host" in
+		*[!0-9.]*) ;;
+		*)
+			is_ipv4_literal "$_host"
+			return $?
+			;;
+	esac
+	_host_saved_ifs="$IFS"
+	IFS="."
+	set -f
+	set -- $_host
+	IFS="$_host_saved_ifs"
+	[ "$#" -ge 1 ] || { set +f; return 1; }
+	for _host_label in "$@"; do
+		case "$_host_label" in
+			''|-*|*-|*[!0-9A-Za-z._-]*) set +f; return 1 ;;
+		esac
+		[ "${#_host_label}" -le 63 ] || { set +f; return 1; }
+	done
+	set +f
+	return 0
+}
+
+is_safe_absolute_path() {
+	_path="$1"
+	case "$_path" in
+		/|/*) ;;
+		*) return 1 ;;
+	esac
+	[ "$_path" != "/" ] || return 1
+	[ "${#_path}" -le 255 ] || return 1
+	case "$_path" in
+		*[!0-9A-Za-z._/-]*|*//*) return 1 ;;
+	esac
+	_path_saved_ifs="$IFS"
+	IFS="/"
+	set -f
+	set -- $_path
+	IFS="$_path_saved_ifs"
+	for _path_seg in "$@"; do
+		[ "$_path_seg" != ".." ] || { set +f; return 1; }
+	done
+	set +f
+	return 0
+}
+
+validate_csv_sans() {
+	_vkind="$1"
+	_vcsv="$2"
+	[ -n "$_vcsv" ] || return 0
+	case "$_vcsv" in
+		,*|*,|*,,*)
+			log_err "Empty ${_vkind} SAN entry in CrossDesk certificate configuration"
+			return 1
+			;;
+	esac
+	_vsaved_ifs="$IFS"
+	IFS=","
+	set -f
+	for _vitem in $_vcsv; do
+		_vitem="$(printf '%s' "$_vitem" | sed 's/^[ \t]*//;s/[ \t]*$//')"
+		if [ -z "$_vitem" ] || ! is_valid_san_token "$_vitem"; then
+			IFS="$_vsaved_ifs"; set +f
+			log_err "Invalid ${_vkind} SAN entry '${_vitem}' in CrossDesk certificate configuration"
+			return 1
+		fi
+		case "$_vkind" in
+			IP)
+				if ! is_ipv4_literal "$_vitem" && ! is_ipv6_literal "$_vitem"; then
+					IFS="$_vsaved_ifs"; set +f
+					log_err "Invalid IP SAN entry '${_vitem}' (use a bare IPv4/IPv6 address, no brackets/ports)"
+					return 1
+				fi
+				;;
+			DNS)
+				if is_ipv4_literal "$_vitem" || is_ipv6_literal "$_vitem" || ! is_valid_domain_name "$_vitem"; then
+					IFS="$_vsaved_ifs"; set +f
+					log_err "Invalid DNS SAN entry '${_vitem}'"
+					return 1
+				fi
+				;;
+			*)
+				IFS="$_vsaved_ifs"; set +f
+				return 1
+				;;
+		esac
+	done
+	IFS="$_vsaved_ifs"
+	set +f
+	return 0
+}
+
+validate_ice_servers() {
+	_ice="$1"
+	[ -n "$_ice" ] || return 0
+	_ice_lf="$(printf '%s' "$_ice" | wc -l | tr -d ' \t\r')"
+	if [ "$_ice_lf" -ne 0 ] || printf '%s' "$_ice" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+		log_err "Invalid crossdesk.main.ice_servers: must be a single-line JSON array without control characters"
+		return 1
+	fi
+	if [ "${#_ice}" -gt 32768 ]; then
+		log_err "Invalid crossdesk.main.ice_servers: JSON value is too large"
+		return 1
+	fi
+	case "$(printf '%s' "$_ice" | sed 's/^[ \t]*//')" in
+		\[*) ;;
+		*)
+			log_err "Invalid crossdesk.main.ice_servers: value must be a JSON array"
+			return 1
+			;;
+	esac
+	if ! command -v jsonfilter >/dev/null 2>&1; then
+		log_err "jsonfilter is required to validate crossdesk.main.ice_servers (install jsonfilter)"
+		return 1
+	fi
+	if ! printf '%s' "$_ice" | jsonfilter -e '@' >/dev/null 2>&1; then
+		log_err "Invalid crossdesk.main.ice_servers: malformed JSON"
+		return 1
+	fi
+	return 0
+}
+
+append_cert_san_entry() {
+	_cs_entry="$1"
+	[ -n "$_cs_entry" ] || return 0
+	case ",${CERT_SAN_LIST}," in
+		*",${_cs_entry},"*) return 0 ;;
+	esac
+	if [ -z "$CERT_SAN_LIST" ]; then
+		CERT_SAN_LIST="$_cs_entry"
+	else
+		CERT_SAN_LIST="${CERT_SAN_LIST},${_cs_entry}"
+	fi
+}
+
+append_cert_san_csv() {
+	_csc_kind="$1"
+	_csc_csv="$2"
+	[ -n "$_csc_csv" ] || return 0
+	_csc_saved_ifs="$IFS"
+	IFS=","
+	set -f
+	for _csc_item in $_csc_csv; do
+		_csc_item="$(printf '%s' "$_csc_item" | sed 's/^[ \t]*//;s/[ \t]*$//')"
+		[ -n "$_csc_item" ] || continue
+		append_cert_san_entry "${_csc_kind}:${_csc_item}"
+	done
+	IFS="$_csc_saved_ifs"
+	set +f
+}
+
+build_cert_san_list() {
+	_bc_primary="$1"
+	_bc_ips="$2"
+	_bc_domains="$3"
+	CERT_SAN_LIST=""
+	[ -n "$_bc_primary" ] || return 1
+	if is_ipv4_literal "$_bc_primary"; then
+		append_cert_san_entry "IP:${_bc_primary}"
+	elif is_ipv6_literal "$_bc_primary"; then
+		append_cert_san_entry "IP:${_bc_primary}"
+	elif is_valid_domain_name "$_bc_primary"; then
+		append_cert_san_entry "DNS:${_bc_primary}"
+	else
+		return 1
+	fi
+	append_cert_san_csv "IP" "$_bc_ips"
+	append_cert_san_csv "DNS" "$_bc_domains"
+	[ -n "$CERT_SAN_LIST" ]
+}
+
+cert_covers_sans() {
+	_cc_cert="$1"
+	_cc_list="$2"
+	[ -n "$_cc_cert" ] && [ -n "$_cc_list" ] || return 1
+	_cc_saved_ifs="$IFS"
+	IFS=","
+	set -f
+	for _cc_entry in $_cc_list; do
+		case "$_cc_entry" in
+			IP:*)
+				if ! openssl x509 -in "$_cc_cert" -noout -checkip "${_cc_entry#IP:}" >/dev/null 2>&1; then
+					IFS="$_cc_saved_ifs"; set +f
+					return 1
+				fi
+				;;
+			DNS:*)
+				if ! openssl x509 -in "$_cc_cert" -noout -checkhost "${_cc_entry#DNS:}" >/dev/null 2>&1; then
+					IFS="$_cc_saved_ifs"; set +f
+					return 1
+				fi
+				;;
+			*)
+				IFS="$_cc_saved_ifs"; set +f
+				return 1
+				;;
+		esac
+	done
+	IFS="$_cc_saved_ifs"
+	set +f
+	return 0
+}
+
 generate_secret_if_empty() {
 	section="$1"
 	option="$2"
@@ -107,12 +461,12 @@ resolve_run_identity() {
 verify_cert_pair() {
 	cert_file="$1"
 	key_file="$2"
-	[ -f "$cert_file" ] && [ -s "$cert_file" ] && [ -f "$key_file" ] && [ -s "$key_file" ] || return 1
-	if command -v openssl >/dev/null 2>&1; then
-		cert_pub="$(openssl x509 -in "$cert_file" -noout -pubkey 2>/dev/null)" || return 1
-		key_pub="$(openssl pkey -in "$key_file" -pubout 2>/dev/null)" || return 1
-		[ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ] || return 1
-	fi
+	[ -f "$cert_file" ] && [ -s "$cert_file" ] && [ -r "$cert_file" ] || return 1
+	[ -f "$key_file" ] && [ -s "$key_file" ] && [ -r "$key_file" ] || return 1
+	command -v openssl >/dev/null 2>&1 || return 1
+	cert_pub="$(openssl x509 -in "$cert_file" -noout -pubkey 2>/dev/null)" || return 1
+	key_pub="$(openssl pkey -in "$key_file" -pubout 2>/dev/null)" || return 1
+	[ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ] || return 1
 	return 0
 }
 
@@ -126,9 +480,16 @@ prepare_certs() {
 	san_domains="$7"
 
 	certs_dir="${data_dir}/certs"
-	mkdir -p "$certs_dir"
+	mkdir -p "$certs_dir" || {
+		log_err "Failed to create certificate directory ${certs_dir}"
+		return 1
+	}
 
 	if [ "$cert_mode" = "custom" ]; then
+		if ! is_safe_absolute_path "$tls_cert" || ! is_safe_absolute_path "$tls_key"; then
+			log_err "cert_mode=custom requires safe absolute paths for tls_cert (${tls_cert}) and tls_key (${tls_key})"
+			return 1
+		fi
 		if ! verify_cert_pair "$tls_cert" "$tls_key"; then
 			log_err "cert_mode=custom requires matching readable tls_cert (${tls_cert}) and tls_key (${tls_key})"
 			return 1
@@ -138,30 +499,69 @@ prepare_certs() {
 		return 0
 	fi
 
+	if ! command -v openssl >/dev/null 2>&1; then
+		log_err "openssl CLI is required to validate/generate self-signed certificates (install openssl-util)"
+		return 1
+	fi
+	if [ -z "$primary_host" ]; then
+		log_err "Cannot prepare self-signed certificates: set public_host or external_ip or cert_san_ips"
+		return 1
+	fi
+	if ! build_cert_san_list "$primary_host" "$san_ips" "$san_domains"; then
+		log_err "Invalid self-signed certificate host/SAN configuration (primary='${primary_host}', ips='${san_ips}', domains='${san_domains}')"
+		return 1
+	fi
+
 	RESOLVED_CERT="${certs_dir}/api.crossdesk.cn_bundle.crt"
 	RESOLVED_KEY="${certs_dir}/api.crossdesk.cn.key"
+	RESOLVED_ROOT_CERT="${certs_dir}/api.crossdesk.cn_root.crt"
+	RESOLVED_ROOT_KEY="${certs_dir}/api.crossdesk.cn_root.key"
 
 	need_gen=0
-	if [ ! -s "$RESOLVED_CERT" ] || [ ! -s "$RESOLVED_KEY" ]; then
+	if [ ! -f "$RESOLVED_CERT" ] || [ -L "$RESOLVED_CERT" ] || [ ! -s "$RESOLVED_CERT" ] \
+		|| [ ! -f "$RESOLVED_KEY" ] || [ -L "$RESOLVED_KEY" ] || [ ! -s "$RESOLVED_KEY" ]; then
 		need_gen=1
-	elif command -v openssl >/dev/null 2>&1; then
-		# Regenerate automatically if expired or expiring within 30 days
-		if ! openssl x509 -in "$RESOLVED_CERT" -checkend 2592000 -noout >/dev/null 2>&1; then
-			log_warn "Self-signed certificate is expired or expiring soon; regenerating"
-			need_gen=1
-		elif ! verify_cert_pair "$RESOLVED_CERT" "$RESOLVED_KEY"; then
-			log_warn "Self-signed certificate and key do not match; regenerating"
-			need_gen=1
-		fi
+	elif ! openssl x509 -in "$RESOLVED_CERT" -checkend 2592000 -noout >/dev/null 2>&1; then
+		log_warn "Self-signed certificate is expired or expiring within 30 days; regenerating"
+		need_gen=1
+	elif ! verify_cert_pair "$RESOLVED_CERT" "$RESOLVED_KEY"; then
+		log_warn "Self-signed certificate and key do not match; regenerating"
+		need_gen=1
+	elif [ ! -f "$RESOLVED_ROOT_CERT" ] || [ -L "$RESOLVED_ROOT_CERT" ] || [ ! -s "$RESOLVED_ROOT_CERT" ] \
+		|| [ ! -f "$RESOLVED_ROOT_KEY" ] || [ -L "$RESOLVED_ROOT_KEY" ] || [ ! -s "$RESOLVED_ROOT_KEY" ] \
+		|| ! openssl x509 -in "$RESOLVED_ROOT_CERT" -checkend 2592000 -noout >/dev/null 2>&1 \
+		|| ! openssl x509 -in "$RESOLVED_ROOT_CERT" -noout -text 2>/dev/null | grep -q 'CA:TRUE' \
+		|| ! verify_cert_pair "$RESOLVED_ROOT_CERT" "$RESOLVED_ROOT_KEY"; then
+		log_warn "Self-signed root CA is missing, invalid, mismatched or expiring; reissuing"
+		need_gen=1
+	elif ! openssl verify -CAfile "$RESOLVED_ROOT_CERT" "$RESOLVED_CERT" >/dev/null 2>&1; then
+		log_warn "Self-signed server certificate is not signed by the persisted root CA; reissuing"
+		need_gen=1
+	elif ! cert_covers_sans "$RESOLVED_CERT" "$CERT_SAN_LIST"; then
+		log_warn "Self-signed server certificate does not cover required SANs (${CERT_SAN_LIST}); reissuing"
+		need_gen=1
 	fi
 
 	if [ "$need_gen" -eq 1 ]; then
-		if [ -z "$primary_host" ]; then
-			log_err "Cannot auto-generate self-signed certificates: set public_host or external_ip or cert_san_ips"
+		log_info "Generating/reusing self-signed certificates in ${certs_dir} for ${primary_host} (SAN: ${CERT_SAN_LIST})"
+		if ! "$CERT_SCRIPT" "$primary_host" "$certs_dir" "$san_ips" "$san_domains"; then
+			log_err "Self-signed certificate generation failed"
 			return 1
 		fi
-		log_info "Generating self-signed certificates in ${certs_dir} for ${primary_host}"
-		"$CERT_SCRIPT" "$primary_host" "$certs_dir" "$san_ips" "$san_domains" || return 1
+	fi
+
+	# Validate the final published artifacts before handing them to procd/coturn.
+	if ! verify_cert_pair "$RESOLVED_CERT" "$RESOLVED_KEY"; then
+		log_err "Published self-signed certificate/key pair is invalid"
+		return 1
+	fi
+	if ! openssl verify -CAfile "$RESOLVED_ROOT_CERT" "$RESOLVED_CERT" >/dev/null 2>&1; then
+		log_err "Published self-signed certificate does not verify against ${RESOLVED_ROOT_CERT}"
+		return 1
+	fi
+	if ! cert_covers_sans "$RESOLVED_CERT" "$CERT_SAN_LIST"; then
+		log_err "Published self-signed certificate does not cover required SANs (${CERT_SAN_LIST})"
+		return 1
 	fi
 	return 0
 }
@@ -176,19 +576,44 @@ prepare_coturn_certs() {
 		return 1
 	}
 
-	mkdir -p "$COTURN_CERT_DIR"
+	if ! mkdir -p "$COTURN_CERT_DIR"; then
+		log_err "Failed to create coturn certificate directory ${COTURN_CERT_DIR}"
+		return 1
+	fi
 	chown "root:${run_group}" "$COTURN_CERT_DIR" 2>/dev/null || true
-	chmod 0750 "$COTURN_CERT_DIR"
+	chmod 0750 "$COTURN_CERT_DIR" || {
+		log_err "Failed to set permissions on ${COTURN_CERT_DIR}"
+		return 1
+	}
 
-	tmp_cert="${COTURN_CERT_DIR}/.bundle.crt.tmp"
-	tmp_key="${COTURN_CERT_DIR}/.server.key.tmp"
-	cp "$src_cert" "$tmp_cert"
-	cp "$src_key" "$tmp_key"
+	tmp_cert="${COTURN_CERT_DIR}/.bundle.crt.tmp.$$"
+	tmp_key="${COTURN_CERT_DIR}/.server.key.tmp.$$"
+	if ! cp "$src_cert" "$tmp_cert" || ! cp "$src_key" "$tmp_key"; then
+		rm -f "$tmp_cert" "$tmp_key"
+		log_err "Failed to stage certificate/key copies for coturn"
+		return 1
+	fi
 	chown "root:${run_group}" "$tmp_cert" "$tmp_key" 2>/dev/null || true
-	chmod 0644 "$tmp_cert"
-	chmod 0640 "$tmp_key"
-	mv -f "$tmp_cert" "${COTURN_CERT_DIR}/bundle.crt"
-	mv -f "$tmp_key" "${COTURN_CERT_DIR}/server.key"
+	if ! chmod 0644 "$tmp_cert" || ! chmod 0640 "$tmp_key"; then
+		rm -f "$tmp_cert" "$tmp_key"
+		log_err "Failed to set permissions on staged coturn certificate/key copies"
+		return 1
+	fi
+	if ! mv -f "$tmp_cert" "${COTURN_CERT_DIR}/bundle.crt"; then
+		rm -f "$tmp_cert" "$tmp_key"
+		log_err "Failed to publish coturn certificate bundle"
+		return 1
+	fi
+	if ! mv -f "$tmp_key" "${COTURN_CERT_DIR}/server.key"; then
+		rm -f "$tmp_key"
+		log_err "Failed to publish coturn private key"
+		return 1
+	fi
+	verify_cert_pair "${COTURN_CERT_DIR}/bundle.crt" "${COTURN_CERT_DIR}/server.key" || {
+		log_err "Published coturn certificate/key pair validation failed"
+		return 1
+	}
+	return 0
 }
 
 write_coturn_conf() {
@@ -335,9 +760,20 @@ sync_cron_jobs() {
 	want_enable="${1:-0}"
 	ip_interval="${2:-5}"
 	cert_reload="${3:-1}"
+	case "$want_enable" in
+		1|on|true|yes|enabled) want_enable=1 ;;
+		*) want_enable=0 ;;
+	esac
+	case "$cert_reload" in
+		1|on|true|yes|enabled) cert_reload=1 ;;
+		*) cert_reload=0 ;;
+	esac
 	cron_dir="$(dirname "$CRON_FILE")"
 	tmp_cron="${CRON_FILE}.tmp.$$"
 
+	if [ "$want_enable" -ne 1 ] && [ ! -f "$CRON_FILE" ]; then
+		return 0
+	fi
 	mkdir -p "$cron_dir" 2>/dev/null || return 0
 
 	old_umask="$(umask)"
@@ -405,7 +841,12 @@ sync_cron_jobs() {
 
 	if [ ! -f "$CRON_FILE" ] || ! cmp -s "$tmp_cron" "$CRON_FILE"; then
 		chmod 0600 "$tmp_cron" 2>/dev/null || true
-		mv -f "$tmp_cron" "$CRON_FILE"
+		if ! mv -f "$tmp_cron" "$CRON_FILE"; then
+			rm -f "$tmp_cron"
+			umask "$old_umask"
+			log_err "Failed to atomically replace ${CRON_FILE}; skipping cron reload"
+			return 1
+		fi
 		if [ -x /etc/init.d/cron ]; then
 			/etc/init.d/cron reload >/dev/null 2>&1 || /etc/init.d/cron restart >/dev/null 2>&1 || true
 		fi
@@ -434,12 +875,6 @@ start_service() {
 	if [ "$enabled" -ne 1 ]; then
 		sync_cron_jobs 0
 		return 0
-	fi
-
-	config_get cron_ip_sync_interval main cron_ip_sync_interval "5"
-	config_get_bool cron_cert_reload main cron_cert_reload 1
-	if [ -z "${CROSSDESK_SKIP_CRON_SYNC:-}" ]; then
-		sync_cron_jobs 1 "$cron_ip_sync_interval" "$cron_cert_reload"
 	fi
 
 	config_get data_dir main data_dir "/opt/crossdesk"
@@ -495,7 +930,69 @@ start_service() {
 	config_get proc_group coturn proc_group "turnserver"
 	config_get coturn_nofile coturn nofile "32768"
 
-	mkdir -p "$RUN_DIR" "$data_dir" "${data_dir}/db" "${data_dir}/certs" "$log_dir"
+	# Reject invalid or unsafe UCI values before passing them to procd, files
+	# under data_dir/log_dir, generated certificates, or coturn configuration.
+	if ! is_safe_absolute_path "$data_dir"; then
+		fail_start "Invalid crossdesk.main.data_dir '${data_dir}' (must be an absolute path without whitespace, '..' or '//')"
+		return 1
+	fi
+	if ! is_safe_absolute_path "$log_dir"; then
+		fail_start "Invalid crossdesk.main.log_dir '${log_dir}' (must be an absolute path without whitespace, '..' or '//')"
+		return 1
+	fi
+	if ! is_safe_absolute_path "$admin_web_dir"; then
+		fail_start "Invalid crossdesk.main.admin_web_dir '${admin_web_dir}' (must be an absolute path)"
+		return 1
+	fi
+	if ! is_valid_port "$server_port"; then
+		fail_start "Invalid crossdesk.main.server_port '${server_port}' (expected 1-65535)"
+		return 1
+	fi
+	if ! is_valid_port "$coturn_port" || ! is_valid_port "$min_port" || ! is_valid_port "$max_port"; then
+		fail_start "Invalid coturn port configuration (port='${coturn_port}', min_port='${min_port}', max_port='${max_port}'; expected 1-65535)"
+		return 1
+	fi
+	if [ "$min_port" -gt "$max_port" ]; then
+		fail_start "Invalid coturn relay port range (min_port=${min_port} must be <= max_port=${max_port})"
+		return 1
+	fi
+	case "$cert_mode" in
+		selfsigned|custom) ;;
+		*)
+			fail_start "Invalid crossdesk.main.cert_mode '${cert_mode}' (expected selfsigned or custom)"
+			return 1
+			;;
+	esac
+	if [ -n "$public_host" ] && ! is_safe_public_host "$public_host"; then
+		fail_start "Invalid crossdesk.main.public_host '${public_host}' (use a bare domain/IP without scheme, port, brackets, path or whitespace)"
+		return 1
+	fi
+	if [ "$cert_mode" = "custom" ]; then
+		if ! is_safe_absolute_path "$tls_cert" || ! is_safe_absolute_path "$tls_key"; then
+			fail_start "cert_mode=custom requires absolute tls_cert and tls_key paths (tls_cert='${tls_cert}', tls_key='${tls_key}')"
+			return 1
+		fi
+	else
+		if ! validate_csv_sans "IP" "$cert_san_ips" || ! validate_csv_sans "DNS" "$cert_san_domains"; then
+			return 1
+		fi
+	fi
+	if [ -n "$listening_ip" ] && ! is_ipv4_literal "$listening_ip"; then
+		fail_start "Invalid crossdesk.coturn.listening_ip '${listening_ip}' (expected a bare IPv4 address)"
+		return 1
+	fi
+	if [ "$coturn_enabled" -eq 1 ] && [ -n "$relay_ip" ] && ! is_ipv4_literal "$relay_ip"; then
+		fail_start "Invalid crossdesk.coturn.relay_ip '${relay_ip}' (expected a bare IPv4 address)"
+		return 1
+	fi
+	if ! validate_ice_servers "$ice_servers"; then
+		return 1
+	fi
+
+	mkdir -p "$RUN_DIR" "$data_dir" "${data_dir}/db" "${data_dir}/certs" "$log_dir" || {
+		fail_start "Failed to create required runtime/data/log directories"
+		return 1
+	}
 	chmod 0755 "$RUN_DIR"
 
 	local external_ip="${CROSSDESK_SYNCED_EXTERNAL_IP:-}"
@@ -512,6 +1009,14 @@ start_service() {
 	fi
 	if [ -z "$relay_ip" ]; then
 		relay_ip="$listening_ip"
+	fi
+	if [ "$coturn_enabled" -eq 1 ] && ! is_ipv4_literal "$listening_ip"; then
+		fail_start "Could not determine a valid IPv4 coturn listening_ip (got '${listening_ip}'); set crossdesk.coturn.listening_ip"
+		return 1
+	fi
+	if [ "$coturn_enabled" -eq 1 ] && ! is_ipv4_literal "$relay_ip"; then
+		fail_start "Invalid crossdesk.coturn.relay_ip '${relay_ip}' (expected a bare IPv4 address)"
+		return 1
 	fi
 
 	local coturn_ready=0
@@ -546,6 +1051,13 @@ start_service() {
 
 	prepare_certs "$cert_mode" "$data_dir" "$tls_cert" "$tls_key" \
 		"$primary_host" "$san_ips_combined" "$cert_san_domains" || return 1
+
+	if [ -z "${CROSSDESK_SKIP_CRON_SYNC:-}" ]; then
+		config_get cron_ip_sync_interval main cron_ip_sync_interval "5"
+		config_get_bool cron_cert_reload main cron_cert_reload 1
+		sync_cron_jobs 1 "$cron_ip_sync_interval" "$cron_cert_reload" \
+			|| log_err "Failed to update CrossDesk managed cron entries"
+	fi
 
 	# Instance 1: CrossDesk Signaling Server
 	procd_open_instance server
@@ -679,17 +1191,34 @@ reload_coturn() {
 }
 
 reload_certs() {
-	if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
-		svc_json="$(ubus call service list '{"name":"crossdesk"}' 2>/dev/null || true)"
-		turn_r="$(printf '%s' "$svc_json" | jsonfilter -e '@.crossdesk.instances.coturn.running' 2>/dev/null || true)"
-		if [ "$turn_r" != "true" ]; then
-			return 0
-		fi
-	fi
+	# Exit codes consumed by luci.crossdesk reload_certs RPC:
+	#   0 success, 2 service disabled, 3 coturn not running or ubus/jsonfilter unavailable,
+	#   4 certificate validation/copy failed, 5 sending SIGUSR2 failed.
 	config_load crossdesk
 	local enabled data_dir cert_mode tls_cert tls_key proc_user proc_group
+	local public_host cert_san_ips cert_san_domains listening_ip
+	local external_ip primary_host san_ips_combined
 	config_get_bool enabled main enabled 0
-	[ "$enabled" -eq 1 ] || return 0
+	if [ "$enabled" -ne 1 ]; then
+		log_info "CrossDesk service is disabled; skipping certificate reload"
+		return 2
+	fi
+
+	if ! command -v ubus >/dev/null 2>&1 || ! command -v jsonfilter >/dev/null 2>&1; then
+		log_warn "ubus or jsonfilter is unavailable; cannot verify coturn runtime state"
+		return 3
+	fi
+	svc_json="$(ubus call service list '{"name":"crossdesk"}' 2>/dev/null || true)"
+	if [ -z "$svc_json" ] || [ "$svc_json" = "{}" ]; then
+		log_info "CrossDesk service is not running; skipping certificate reload"
+		return 3
+	fi
+	turn_r="$(printf '%s' "$svc_json" | jsonfilter -e '@.crossdesk.instances.coturn.running' 2>/dev/null || true)"
+	if [ "$turn_r" != "true" ]; then
+		log_info "coturn instance is not running; skipping certificate reload"
+		return 3
+	fi
+
 	config_get data_dir main data_dir "/opt/crossdesk"
 	config_get cert_mode main cert_mode "selfsigned"
 	config_get tls_cert main tls_cert ""
@@ -701,18 +1230,59 @@ reload_certs() {
 	if [ "$cert_mode" = "custom" ]; then
 		cert_path="$tls_cert"
 		key_path="$tls_key"
+	elif [ "$cert_mode" = "selfsigned" ]; then
+		config_get public_host main public_host ""
+		config_get cert_san_ips main cert_san_ips ""
+		config_get cert_san_domains main cert_san_domains ""
+		config_get listening_ip coturn listening_ip ""
+		if ! validate_csv_sans "IP" "$cert_san_ips" || ! validate_csv_sans "DNS" "$cert_san_domains"; then
+			return 4
+		fi
+		external_ip=""
+		if [ -r "$STATE_IP_FILE" ]; then
+			external_ip="$(cat "$STATE_IP_FILE" 2>/dev/null || true)"
+		fi
+		[ -n "$external_ip" ] || external_ip="$("$IP_SYNC_SCRIPT" --print 2>/dev/null || true)"
+		[ -n "$listening_ip" ] || listening_ip="$(resolve_lan_ip)"
+		primary_host="$public_host"
+		[ -n "$primary_host" ] || primary_host="$external_ip"
+		[ -n "$primary_host" ] || primary_host="$listening_ip"
+		san_ips_combined="$cert_san_ips"
+		if [ -n "$listening_ip" ]; then
+			if [ -z "$san_ips_combined" ]; then
+				san_ips_combined="$listening_ip"
+			else
+				san_ips_combined="${san_ips_combined},${listening_ip}"
+			fi
+		fi
+		if ! prepare_certs "selfsigned" "$data_dir" "" "" \
+			"$primary_host" "$san_ips_combined" "$cert_san_domains"; then
+			log_err "Failed to prepare/renew self-signed certificates for reload_certs"
+			return 4
+		fi
+		cert_path="$RESOLVED_CERT"
+		key_path="$RESOLVED_KEY"
 	else
-		cert_path="${data_dir}/certs/api.crossdesk.cn_bundle.crt"
-		key_path="${data_dir}/certs/api.crossdesk.cn.key"
+		log_err "Invalid crossdesk.main.cert_mode '${cert_mode}'"
+		return 4
+	fi
+	if ! is_safe_absolute_path "$cert_path" || ! is_safe_absolute_path "$key_path"; then
+		log_err "Invalid certificate/key path for reload_certs (cert='${cert_path}', key='${key_path}')"
+		return 4
 	fi
 
 	resolve_run_identity "$proc_user" "$proc_group"
-	prepare_coturn_certs "$cert_path" "$key_path" "$RUN_GROUP" || return 1
+	prepare_coturn_certs "$cert_path" "$key_path" "$RUN_GROUP" || {
+		log_err "Failed to validate or copy certificate/key for coturn"
+		return 4
+	}
 
-	if command -v ubus >/dev/null 2>&1; then
-		ubus call service signal '{"name":"crossdesk","instance":"coturn","signal":12}' >/dev/null 2>&1 || true
-		log_info "Updated coturn certificates and sent SIGUSR2"
+	if ! ubus call service signal '{"name":"crossdesk","instance":"coturn","signal":12}' >/dev/null 2>&1; then
+		log_err "Updated coturn certificates but failed to send SIGUSR2 signal to coturn instance"
+		return 5
 	fi
+	log_info "Updated coturn certificates and sent SIGUSR2"
+	return 0
 }
 
 status_service() {

@@ -44,6 +44,267 @@ var callCrossdeskRestart = rpc.declare({
 
 var diagInFlight = false;
 
+/*
+ * Client-side validation mirrors crossdesk-server/init scripts and upstream
+ * ice_server_config_issuer.cpp so invalid UCI values are rejected before save.
+ * Every validator returns true when valid, or a localized error string.
+ */
+var ICE_URL_RE = /^(stun|turn):(\[[0-9A-Za-z:.%_-]+\]|[A-Za-z0-9._-]+)(:([0-9]{1,5}))?(\?transport=(udp|tcp))?$/;
+
+function parsePortNumber(value) {
+	var s = (value == null) ? '' : String(value);
+	if (!/^[0-9]{1,5}$/.test(s))
+		return null;
+	var port = parseInt(s, 10);
+	return (port >= 1 && port <= 65535) ? port : null;
+}
+
+function isIpv4Value(value) {
+	if (typeof value !== 'string')
+		return false;
+	var parts = value.split('.');
+	if (parts.length !== 4)
+		return false;
+	for (var i = 0; i < parts.length; i++) {
+		if (!/^[0-9]{1,3}$/.test(parts[i]))
+			return false;
+		if (parseInt(parts[i], 10) > 255)
+			return false;
+	}
+	return true;
+}
+
+function isIpv6Value(value) {
+	if (typeof value !== 'string' || value === '' || value.length > 64)
+		return false;
+	if (value.indexOf(':') < 0 || !/^[0-9A-Fa-f:.]+$/.test(value))
+		return false;
+	if (value.indexOf(':::') >= 0)
+		return false;
+	var compressed = value.split('::');
+	if (compressed.length > 2)
+		return false;
+
+	function parsePart(part, allowIpv4) {
+		if (part === '')
+			return { ok: true, count: 0 };
+		var segs = part.split(':');
+		var count = 0;
+		for (var i = 0; i < segs.length; i++) {
+			var seg = segs[i];
+			if (seg === '')
+				return { ok: false };
+			if (seg.indexOf('.') >= 0) {
+				if (!allowIpv4 || i !== segs.length - 1 || !isIpv4Value(seg))
+					return { ok: false };
+				count += 2;
+			} else {
+				if (!/^[0-9A-Fa-f]{1,4}$/.test(seg))
+					return { ok: false };
+				count += 1;
+			}
+		}
+		return { ok: true, count: count };
+	}
+
+	if (compressed.length === 2) {
+		var left = parsePart(compressed[0], false);
+		var right = parsePart(compressed[1], true);
+		if (!left.ok || !right.ok)
+			return false;
+		return (left.count + right.count) <= 7;
+	}
+	var full = parsePart(value, true);
+	return full.ok && full.count === 8;
+}
+
+function isDomainValue(value) {
+	if (typeof value !== 'string' || value === '' || value.length > 253)
+		return false;
+	if (!/^[0-9A-Za-z._-]+$/.test(value))
+		return false;
+	if (/^[0-9.]+$/.test(value))
+		return false;
+	if (value.charAt(0) === '.' || value.charAt(value.length - 1) === '.' ||
+		value.charAt(0) === '-' || value.charAt(value.length - 1) === '-' ||
+		value.indexOf('..') >= 0)
+		return false;
+	var labels = value.split('.');
+	for (var i = 0; i < labels.length; i++) {
+		var label = labels[i];
+		if (label.length < 1 || label.length > 63)
+			return false;
+		if (label.charAt(0) === '-' || label.charAt(label.length - 1) === '-')
+			return false;
+		if (!/^[0-9A-Za-z_](?:[0-9A-Za-z_-]*[0-9A-Za-z_])?$/.test(label))
+			return false;
+	}
+	return true;
+}
+
+function isSafeHostValue(value) {
+	if (typeof value !== 'string' || value === '' || value.length > 253)
+		return false;
+	if (/[^0-9A-Za-z._:-]/.test(value))
+		return false;
+	if (value.charAt(0) === '.' || value.charAt(0) === '-' ||
+		value.charAt(value.length - 1) === '.' || value.indexOf('..') >= 0)
+		return false;
+	if (value.indexOf(':') >= 0)
+		return isIpv6Value(value);
+	if (/^[0-9.]+$/.test(value))
+		return isIpv4Value(value);
+	return isDomainValue(value);
+}
+
+function validatePublicHostValue(value) {
+	var s = (value == null) ? '' : String(value);
+	if (s === '')
+		return true;
+	if (!isSafeHostValue(s))
+		return _('对外公网域名必须为纯域名或 IP，不能包含 https://、端口、路径、方括号或空白');
+	return true;
+}
+
+function validateCertSanIpsValue(value) {
+	var s = (value == null) ? '' : String(value);
+	if (s === '')
+		return true;
+	if (/[\r\n]/.test(s))
+		return _('附加 SAN IP 必须为单行逗号分隔列表');
+	var items = s.split(',');
+	for (var i = 0; i < items.length; i++) {
+		var item = items[i].replace(/^[ \t]+|[ \t]+$/g, '');
+		if (item === '')
+			return _('附加 SAN IP 列表存在空项');
+		if (!isIpv4Value(item) && !isIpv6Value(item))
+			return _('无效的 SAN IP 地址：') + item + _('（不要使用方括号、端口或域名）');
+	}
+	return true;
+}
+
+function validateCertSanDomainsValue(value) {
+	var s = (value == null) ? '' : String(value);
+	if (s === '')
+		return true;
+	if (/[\r\n]/.test(s))
+		return _('附加 SAN 域名必须为单行逗号分隔列表');
+	var items = s.split(',');
+	for (var i = 0; i < items.length; i++) {
+		var item = items[i].replace(/^[ \t]+|[ \t]+$/g, '');
+		if (item === '')
+			return _('附加 SAN 域名列表存在空项');
+		if (!isDomainValue(item))
+			return _('无效的 SAN 域名：') + item + _('（不能填写 IP、通配符、端口或 URL）');
+	}
+	return true;
+}
+
+function validateAbsolutePathValue(value) {
+	var s = (value == null) ? '' : String(value);
+	if (s === '')
+		return _('路径不能为空');
+	if (s.length > 255 || /[\r\n\t ]/.test(s))
+		return _('路径不能包含空白或控制字符');
+	if (s.charAt(0) !== '/' || s === '/' || !/^[0-9A-Za-z._/-]+$/.test(s) || s.indexOf('//') >= 0)
+		return _('请填写合法的绝对路径（以 / 开头）');
+	var segs = s.split('/');
+	for (var i = 0; i < segs.length; i++) {
+		if (segs[i] === '..')
+			return _('路径不能包含 .. 上级目录片段');
+	}
+	return true;
+}
+
+function validateIceServersValue(value) {
+	var raw = (value == null) ? '' : String(value);
+	if (/[\r\n]/.test(raw))
+		return _('ICE 服务器 JSON 必须为单行，不能包含换行符');
+	var s = raw.replace(/^[ \t]+|[ \t]+$/g, '');
+	if (s === '')
+		return true;
+	var list;
+	try {
+		list = JSON.parse(s);
+	} catch (e) {
+		return _('ICE 服务器配置不是合法 JSON');
+	}
+	if (!Array.isArray(list))
+		return _('ICE 服务器配置必须是 JSON 数组');
+	if (list.length > 16)
+		return _('ICE 服务器条目不能超过 16 个');
+
+	var seen = {};
+	var stunCount = 0, turnCount = 0, urlCount = 0;
+	for (var i = 0; i < list.length; i++) {
+		var entry = list[i];
+		if (!entry || typeof entry !== 'object' || Array.isArray(entry) ||
+			!Object.prototype.hasOwnProperty.call(entry, 'urls'))
+			return _('第 ') + (i + 1) + _(' 个 ICE 条目必须是包含 urls 的对象');
+		var urls = entry.urls;
+		if (typeof urls === 'string')
+			urls = [ urls ];
+		if (!Array.isArray(urls) || urls.length === 0)
+			return _('第 ') + (i + 1) + _(' 个 ICE 条目的 urls 必须是非空字符串数组');
+		var secret = '__crossdesk_default_secret__';
+		if (Object.prototype.hasOwnProperty.call(entry, 'shared_secret')) {
+			if (typeof entry.shared_secret !== 'string')
+				return _('第 ') + (i + 1) + _(' 个 ICE 条目的 shared_secret 必须是字符串');
+			secret = entry.shared_secret;
+		}
+		for (var j = 0; j < urls.length; j++) {
+			urlCount++;
+			if (urlCount > 32)
+				return _('ICE URL 总数不能超过 32 个');
+			if (typeof urls[j] !== 'string')
+				return _('ICE URL 必须是字符串');
+			var url = urls[j];
+			if (url.length > 512)
+				return _('ICE URL 过长（最多 512 字符）');
+			if (url.indexOf('turns:') === 0)
+				return _('不支持 turns: (TURN/TLS) 地址，请改用 turn:');
+			var m = ICE_URL_RE.exec(url);
+			if (!m)
+				return _('无效的 ICE URL：') + url + _('（仅支持 stun: 或 turn:，主机与可选端口/transport）');
+			var isTurn = (m[1] === 'turn');
+			if (!isTurn && m[5])
+				return _('STUN 地址不支持 transport 参数：') + url;
+			var port = m[4] ? parsePortNumber(m[4]) : 3478;
+			if (port === null)
+				return _('ICE 端口必须在 1-65535 之间：') + url;
+			var host = m[2];
+			if (host.charAt(0) === '[' && host.indexOf(':') < 0)
+				return _('无效的 ICE 主机地址：') + host;
+			if (host.length + 1 + String(port).length > 255)
+				return _('ICE 主机地址过长：') + host;
+			var zone = host.indexOf('%');
+			var hostKey = (zone < 0)
+				? host.toLowerCase()
+				: (host.slice(0, zone).toLowerCase() + host.slice(zone));
+			var canonical = m[1] + ':' + hostKey + ':' + port +
+				(isTurn ? ('?transport=' + (m[6] === 'tcp' ? 'tcp' : 'udp')) : '');
+			if (isTurn && secret === '')
+				return _('TURN 地址必须配置非空的 shared_secret');
+			if (Object.prototype.hasOwnProperty.call(seen, canonical)) {
+				if (isTurn && seen[canonical] !== secret)
+					return _('重复的 TURN 地址存在冲突的 shared_secret：') + canonical;
+				continue;
+			}
+			seen[canonical] = isTurn ? secret : '';
+			if (isTurn) {
+				turnCount++;
+				if (turnCount > 8)
+					return _('TURN 地址不能超过 8 个');
+			} else {
+				stunCount++;
+				if (stunCount > 8)
+					return _('STUN 地址不能超过 8 个');
+			}
+		}
+	}
+	return true;
+}
+
 /* Wrap dynamic strings as DOM Text nodes so LuCI E() never parses them via innerHTML. */
 function txt(s) {
 	return document.createTextNode(s == null ? '' : String(s));
@@ -87,6 +348,12 @@ function renderCertBadge(st) {
 			'class': 'label',
 			'style': 'background:#cf222e;color:#fff;padding:2px 8px;border-radius:4px;font-weight:600;'
 		}, [ txt(modeLabel + ' · 证书文件缺失或不可读') ]);
+	}
+	if (st.openssl_available === false) {
+		return E('span', {
+			'class': 'label',
+			'style': 'background:#cf222e;color:#fff;padding:2px 8px;border-radius:4px;font-weight:600;'
+		}, [ txt(modeLabel + ' · 缺少 openssl 工具，无法校验证书与私钥') ]);
 	}
 	if (st.cert_key_match === false) {
 		return E('span', {
@@ -231,7 +498,7 @@ return view.extend({
 		var clientHost = st.public_host || st.external_ip || '';
 		var webHost = clientHost || window.location.hostname;
 		var port = st.server_port || '9099';
-		var urlHost = (webHost.indexOf(':') >= 0 && webHost.charAt(0) !== '[') ? ('[' + webHost + ']') : webHost;
+		var urlHost = isIpv6Value(webHost) ? ('[' + webHost + ']') : webHost;
 		var adminUrl = 'https://' + urlHost + ':' + port + '/admin';
 
 		var onlineNode;
@@ -344,9 +611,13 @@ return view.extend({
 						'style': 'margin-right:8px;',
 						'click': ui.createHandlerFn(this, function() {
 							return callCrossdeskSyncIp().then(function(res) {
-								ui.addNotification(null, E('p', {}, [ txt(res && res.ok
+								var ok = !!(res && res.ok);
+								var msg = (res && res.message) || (ok
 									? ('公网 IP 同步完成：' + (res.external_ip || '无变化'))
-									: '公网 IP 同步失败，请检查日志') ]), 'info');
+									: '公网 IP 同步失败，请检查日志');
+								ui.addNotification(null, E('p', {}, [ txt(msg) ]), ok ? 'info' : 'warning');
+							}).catch(function(err) {
+								ui.addNotification(null, E('p', {}, [ txt('公网 IP 同步请求失败：' + (err && err.message ? err.message : String(err))) ]), 'warning');
 							});
 						})
 					}, [ txt(_('立即同步公网 IP')) ]),
@@ -356,9 +627,13 @@ return view.extend({
 						'style': 'margin-right:8px;',
 						'click': ui.createHandlerFn(this, function() {
 							return callCrossdeskReloadCerts().then(function(res) {
-								ui.addNotification(null, E('p', {}, [ txt(res && res.ok
+								var ok = !!(res && res.ok);
+								var msg = (res && res.message) || (ok
 									? '已刷新 coturn 证书副本并发送重载信号'
-									: '刷新证书副本失败，请检查证书路径与配对（或确认 coturn 正在运行）') ]), 'info');
+									: '刷新证书副本失败，请检查证书路径与配对（或确认 coturn 正在运行）');
+								ui.addNotification(null, E('p', {}, [ txt(msg) ]), ok ? 'info' : 'warning');
+							}).catch(function(err) {
+								ui.addNotification(null, E('p', {}, [ txt('刷新证书副本请求失败：' + (err && err.message ? err.message : String(err))) ]), 'warning');
 							});
 						})
 					}, [ txt(_('刷新证书副本')) ]),
@@ -367,8 +642,14 @@ return view.extend({
 						'class': 'cbi-button cbi-button-apply',
 						'style': 'margin-right:8px;',
 						'click': ui.createHandlerFn(this, function() {
-							return callCrossdeskRestart().then(function() {
-								ui.addNotification(null, E('p', {}, [ txt('已触发 CrossDesk 服务重启，请稍候查看状态') ]), 'info');
+							return callCrossdeskRestart().then(function(res) {
+								var ok = !!(res && res.ok);
+								var msg = (res && res.message) || (ok
+									? '已触发 CrossDesk 服务重启，请稍候查看状态'
+									: 'CrossDesk 服务重启失败，请查看服务日志');
+								ui.addNotification(null, E('p', {}, [ txt(msg) ]), ok ? 'info' : 'warning');
+							}).catch(function(err) {
+								ui.addNotification(null, E('p', {}, [ txt('重启服务请求失败：' + (err && err.message ? err.message : String(err))) ]), 'warning');
 							});
 						})
 					}, [ txt(_('重启服务')) ]),
@@ -430,8 +711,10 @@ return view.extend({
 
 		o = mainSection.taboption('general', form.Value, 'public_host', _('对外公网域名 (DDNS)'),
 			_('强烈建议配合 MiniGate 填写 DDNS 域名（如 desk.example.com）；填写后外网 IP 变化时仅平滑重载 coturn，信令不断连。'));
-		o.datatype = 'host';
 		o.placeholder = 'desk.example.com';
+		o.validate = function(section_id, value) {
+			return validatePublicHostValue(value);
+		};
 
 		o = mainSection.taboption('general', form.ListValue, 'external_ip_mode', _('公网 IP 获取模式'),
 			_('主路由拨号推荐选择接口获取（iface）；旁路由且开启代理时推荐通过 DoH 解析 DDNS 域名（dns）。'));
@@ -479,11 +762,17 @@ return view.extend({
 			_('存放 SQLite 设备数据库与自签证书，避免落在 /var 内存盘导致重启丢失。'));
 		o.default = '/opt/crossdesk';
 		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			return validateAbsolutePathValue(value);
+		};
 
 		o = mainSection.taboption('general', form.Value, 'log_dir', _('持久化日志目录'),
 			_('存放信令与 coturn 日志文件，默认落在持久分区以便重启后排障。'));
 		o.default = '/opt/crossdesk/log';
 		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			return validateAbsolutePathValue(value);
+		};
 
 		o = mainSection.taboption('general', form.Value, 'log_retention_days', _('日志保留天数'));
 		o.datatype = 'range(1,3650)';
@@ -550,18 +839,34 @@ return view.extend({
 			_('推荐直接指向 MiniGate 申请的通配符证书（如 /etc/minigate/certs/_wildcard_.example.com/fullchain.pem）。'));
 		o.placeholder = '/etc/minigate/certs/_wildcard_.example.com/fullchain.pem';
 		o.depends('cert_mode', 'custom');
+		o.validate = function(section_id, value) {
+			if (value == null || String(value) === '')
+				return true;
+			return validateAbsolutePathValue(value);
+		};
 
 		o = mainSection.taboption('tls_admin', form.Value, 'tls_key', _('私钥路径 (key.pem)'));
 		o.placeholder = '/etc/minigate/certs/_wildcard_.example.com/key.pem';
 		o.depends('cert_mode', 'custom');
+		o.validate = function(section_id, value) {
+			if (value == null || String(value) === '')
+				return true;
+			return validateAbsolutePathValue(value);
+		};
 
 		o = mainSection.taboption('tls_admin', form.Value, 'cert_san_ips', _('自签证书附加 SAN IP（逗号分隔）'));
 		o.placeholder = '192.168.2.2';
 		o.depends('cert_mode', 'selfsigned');
+		o.validate = function(section_id, value) {
+			return validateCertSanIpsValue(value);
+		};
 
 		o = mainSection.taboption('tls_admin', form.Value, 'cert_san_domains', _('自签证书附加 SAN 域名（逗号分隔）'));
 		o.placeholder = 'desk.local';
 		o.depends('cert_mode', 'selfsigned');
+		o.validate = function(section_id, value) {
+			return validateCertSanDomainsValue(value);
+		};
 
 		o = mainSection.taboption('tls_admin', form.Value, 'admin_username', _('管理后台用户名'),
 			_('与密码同时留空表示关闭 https://<host>:<port>/admin 管理后台。'));
@@ -592,6 +897,9 @@ return view.extend({
 
 		o = mainSection.taboption('advanced', form.Value, 'ice_servers', _('自定义 ICE 服务器 JSON（可选）'),
 			_('留空将自动下发本机 Coturn STUN/TURN 地址；填入合法 JSON 数组将覆盖默认列表。'));
+		o.validate = function(section_id, value) {
+			return validateIceServersValue(value);
+		};
 
 		/* Coturn 配置 */
 		coturnSection = m.section(form.NamedSection, 'coturn', 'coturn', _('Coturn STUN/TURN 中继配置'));
